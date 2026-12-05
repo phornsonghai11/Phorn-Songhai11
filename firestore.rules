@@ -1,0 +1,254 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global Safety Net (Default Deny)
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidUserProfile(data, userId) {
+      return data.keys().hasAll(['uid', 'email', 'displayName', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'email', 'displayName', 'photoURL', 'createdAt', 'updatedAt'])
+        && data.uid is string
+        && data.uid == userId
+        && data.uid == request.auth.uid
+        && isValidId(data.uid)
+        && data.email is string
+        && data.email.size() <= 200
+        && data.displayName is string
+        && data.displayName.size() <= 120
+        && (!('photoURL' in data) || (data.photoURL is string && data.photoURL.size() <= 500))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidPreferences(data, userId) {
+      return data.keys().hasAll(['ownerId', 'currencyMode', 'khrRate', 'activeAccountId', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'currencyMode', 'khrRate', 'activeAccountId', 'updatedAt'])
+        && data.ownerId is string
+        && data.ownerId == userId
+        && data.ownerId == request.auth.uid
+        && data.currencyMode is string
+        && data.currencyMode.size() <= 10
+        && data.currencyMode in ['USD', 'BOTH', 'KHR']
+        && data.khrRate is number
+        && data.khrRate >= 100
+        && data.khrRate <= 100000
+        && data.activeAccountId is string
+        && isValidId(data.activeAccountId)
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidAccount(data, userId) {
+      return data.keys().hasAll([
+          'ownerId', 'name', 'accountType', 'broker', 'startingCapital',
+          'syncMode', 'dailyTargetAmount', 'monthlyTargetAmount', 'yearlyTargetAmount',
+          'dailyTargetPercent', 'tradingDaysPerMonth', 'maxDailyLossPercent',
+          'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'name', 'accountType', 'broker', 'startingCapital',
+          'syncMode', 'dailyTargetAmount', 'monthlyTargetAmount', 'yearlyTargetAmount',
+          'dailyTargetPercent', 'tradingDaysPerMonth', 'maxDailyLossPercent',
+          'createdAt', 'updatedAt'
+        ])
+        && data.ownerId is string
+        && data.ownerId == userId
+        && data.ownerId == request.auth.uid
+        && data.name is string
+        && data.name.size() >= 1
+        && data.name.size() <= 80
+        && data.accountType is string
+        && data.accountType.size() <= 20
+        && data.accountType in ['REAL', 'CENT', 'PROP_FIRM', 'DEMO']
+        && data.broker is string
+        && data.broker.size() <= 80
+        && data.startingCapital is number
+        && data.startingCapital >= 1
+        && data.startingCapital <= 100000000
+        && data.syncMode is string
+        && data.syncMode.size() <= 30
+        && data.syncMode in ['FROM_DAILY', 'FROM_MONTHLY', 'FROM_YEARLY', 'COMPOUND_PERCENT']
+        && data.dailyTargetAmount is number
+        && data.dailyTargetAmount >= 0
+        && data.monthlyTargetAmount is number
+        && data.monthlyTargetAmount >= 0
+        && data.yearlyTargetAmount is number
+        && data.yearlyTargetAmount >= 0
+        && data.dailyTargetPercent is number
+        && data.dailyTargetPercent >= 0
+        && data.tradingDaysPerMonth is number
+        && data.tradingDaysPerMonth >= 1
+        && data.tradingDaysPerMonth <= 31
+        && data.maxDailyLossPercent is number
+        && data.maxDailyLossPercent >= 0.1
+        && data.maxDailyLossPercent <= 100
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidEntry(data, userId) {
+      return data.keys().hasAll([
+          'ownerId', 'accountId', 'date', 'category', 'direction', 'session',
+          'lotSize', 'grossAmount', 'fee', 'setup', 'note',
+          'emotion', 'mistakeTag', 'chartUrl', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'accountId', 'date', 'category', 'direction', 'session',
+          'lotSize', 'entryPrice', 'exitPrice', 'pips', 'grossAmount', 'fee',
+          'setup', 'note', 'emotion', 'mistakeTag', 'chartUrl',
+          'createdAt', 'updatedAt'
+        ])
+        && data.ownerId is string
+        && data.ownerId == userId
+        && data.ownerId == request.auth.uid
+        && data.accountId is string
+        && isValidId(data.accountId)
+        && data.date is string
+        && data.date.size() == 10
+        && data.date.matches('^\\d{4}-\\d{2}-\\d{2}$')
+        && data.category is string
+        && data.category.size() <= 20
+        && data.category in ['TRADE', 'EXPENSE', 'DEPOSIT', 'WITHDRAWAL']
+        && data.direction is string
+        && data.direction.size() <= 10
+        && data.direction in ['BUY', 'SELL', 'NONE']
+        && data.session is string
+        && data.session.size() <= 20
+        && data.session in ['ASIAN', 'LONDON', 'NEW_YORK', 'OVERLAP', 'GENERAL']
+        && data.lotSize is number
+        && data.lotSize >= 0
+        && data.lotSize <= 10000
+        && (!('entryPrice' in data) || (data.entryPrice is number && data.entryPrice >= 0))
+        && (!('exitPrice' in data) || (data.exitPrice is number && data.exitPrice >= 0))
+        && (!('pips' in data) || data.pips is number)
+        && data.grossAmount is number
+        && data.fee is number
+        && data.fee >= 0
+        && data.setup is string
+        && data.setup.size() <= 100
+        && data.note is string
+        && data.note.size() <= 500
+        && data.emotion is string
+        && data.emotion.size() <= 80
+        && data.mistakeTag is string
+        && data.mistakeTag.size() <= 80
+        && data.chartUrl is string
+        && data.chartUrl.size() <= 500
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    match /test/connection {
+      allow get: if isSignedIn();
+    }
+
+    match /users/{userId} {
+      allow get: if isValidId(userId) && isOwner(userId);
+      allow list: if false;
+      allow create: if isValidId(userId)
+        && isOwner(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(userId)
+        && isOwner(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['email', 'displayName', 'photoURL', 'updatedAt']);
+      allow delete: if false;
+
+      match /preferences/{prefId} {
+        allow get: if isValidId(userId) && isValidId(prefId) && isOwner(userId);
+        allow list: if isOwner(userId) && existing().ownerId == request.auth.uid;
+        allow create: if isValidId(userId)
+          && isValidId(prefId)
+          && isOwner(userId)
+          && isValidPreferences(incoming(), userId)
+          && incoming().updatedAt == request.time;
+        allow update: if isValidId(userId)
+          && isValidId(prefId)
+          && isOwner(userId)
+          && isValidPreferences(incoming(), userId)
+          && incoming().ownerId == existing().ownerId
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['currencyMode', 'khrRate', 'activeAccountId', 'updatedAt']);
+        allow delete: if isValidId(userId) && isValidId(prefId) && isOwner(userId);
+      }
+
+      match /accounts/{accountId} {
+        allow get: if isValidId(userId) && isValidId(accountId) && isOwner(userId);
+        allow list: if isOwner(userId) && existing().ownerId == request.auth.uid;
+        allow create: if isValidId(userId)
+          && isValidId(accountId)
+          && isOwner(userId)
+          && isValidAccount(incoming(), userId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+        allow update: if isValidId(userId)
+          && isValidId(accountId)
+          && isOwner(userId)
+          && isValidAccount(incoming(), userId)
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'name', 'accountType', 'broker', 'startingCapital',
+            'syncMode', 'dailyTargetAmount', 'monthlyTargetAmount', 'yearlyTargetAmount',
+            'dailyTargetPercent', 'tradingDaysPerMonth', 'maxDailyLossPercent', 'updatedAt'
+          ]);
+        allow delete: if isValidId(userId) && isValidId(accountId) && isOwner(userId);
+      }
+
+      match /entries/{entryId} {
+        allow get: if isValidId(userId) && isValidId(entryId) && isOwner(userId);
+        allow list: if isOwner(userId) && existing().ownerId == request.auth.uid;
+        allow create: if isValidId(userId)
+          && isValidId(entryId)
+          && isOwner(userId)
+          && isValidEntry(incoming(), userId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && existsAfter(/databases/$(database)/documents/users/$(userId)/accounts/$(incoming().accountId));
+        allow update: if isValidId(userId)
+          && isValidId(entryId)
+          && isOwner(userId)
+          && isValidEntry(incoming(), userId)
+          && incoming().ownerId == existing().ownerId
+          && incoming().accountId == existing().accountId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'date', 'category', 'direction', 'session', 'lotSize',
+            'entryPrice', 'exitPrice', 'pips', 'grossAmount', 'fee',
+            'setup', 'note', 'emotion', 'mistakeTag', 'chartUrl', 'updatedAt'
+          ]);
+        allow delete: if isValidId(userId) && isValidId(entryId) && isOwner(userId);
+      }
+    }
+  }
+}

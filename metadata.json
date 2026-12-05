@@ -1,0 +1,6 @@
+{
+  "name": "XAUUSD Ledger — កម្មវិធីតាមដានចំណូល ចំណាយ និងគោលដៅ Trading",
+  "description": "កម្មវិធីគ្រប់គ្រងចំណូល ចំណាយ ប្រាក់ចំណេញ និងខាតប្រចាំថ្ងៃសម្រាប់ការជួញដូរ XAUUSD ជាមួយតារាង Excel ក្រាហ្វិក Dashboard និងមុខងារគណនាគោលដៅស្វ័យប្រវត្តិ។",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

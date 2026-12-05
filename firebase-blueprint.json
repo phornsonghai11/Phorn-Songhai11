@@ -1,0 +1,130 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Private user profile for authenticated Google account",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "email": { "type": "string", "maxLength": 200 },
+        "displayName": { "type": "string", "maxLength": 120 },
+        "photoURL": { "type": "string", "maxLength": 500 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "email", "displayName", "createdAt", "updatedAt"]
+    },
+    "UserPreferences": {
+      "title": "UserPreferences",
+      "description": "Global display and currency preferences for the user",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "currencyMode": { "type": "string", "enum": ["USD", "BOTH", "KHR"], "maxLength": 10 },
+        "khrRate": { "type": "number" },
+        "activeAccountId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "currencyMode", "khrRate", "activeAccountId", "updatedAt"]
+    },
+    "TradingAccount": {
+      "title": "TradingAccount",
+      "description": "Individual trading account (Real, Cent, Prop Firm, Demo) with its own capital and profit targets",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "accountType": { "type": "string", "enum": ["REAL", "CENT", "PROP_FIRM", "DEMO"], "maxLength": 20 },
+        "broker": { "type": "string", "maxLength": 80 },
+        "startingCapital": { "type": "number" },
+        "syncMode": { "type": "string", "enum": ["FROM_DAILY", "FROM_MONTHLY", "FROM_YEARLY", "COMPOUND_PERCENT"], "maxLength": 30 },
+        "dailyTargetAmount": { "type": "number" },
+        "monthlyTargetAmount": { "type": "number" },
+        "yearlyTargetAmount": { "type": "number" },
+        "dailyTargetPercent": { "type": "number" },
+        "tradingDaysPerMonth": { "type": "number" },
+        "maxDailyLossPercent": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "ownerId",
+        "name",
+        "accountType",
+        "broker",
+        "startingCapital",
+        "syncMode",
+        "dailyTargetAmount",
+        "monthlyTargetAmount",
+        "yearlyTargetAmount",
+        "dailyTargetPercent",
+        "tradingDaysPerMonth",
+        "maxDailyLossPercent",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "TradingEntry": {
+      "title": "TradingEntry",
+      "description": "A XAUUSD trade or cashflow record linked to a user and trading account",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "accountId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "date": { "type": "string", "minLength": 10, "maxLength": 10, "pattern": "^\\d{4}-\\d{2}-\\d{2}$" },
+        "category": { "type": "string", "enum": ["TRADE", "EXPENSE", "DEPOSIT", "WITHDRAWAL"], "maxLength": 20 },
+        "direction": { "type": "string", "enum": ["BUY", "SELL", "NONE"], "maxLength": 10 },
+        "session": { "type": "string", "enum": ["ASIAN", "LONDON", "NEW_YORK", "OVERLAP", "GENERAL"], "maxLength": 20 },
+        "lotSize": { "type": "number" },
+        "entryPrice": { "type": "number" },
+        "exitPrice": { "type": "number" },
+        "pips": { "type": "number" },
+        "grossAmount": { "type": "number" },
+        "fee": { "type": "number" },
+        "setup": { "type": "string", "maxLength": 100 },
+        "note": { "type": "string", "maxLength": 500 },
+        "emotion": { "type": "string", "maxLength": 80 },
+        "mistakeTag": { "type": "string", "maxLength": 80 },
+        "chartUrl": { "type": "string", "maxLength": 500 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "ownerId",
+        "accountId",
+        "date",
+        "category",
+        "direction",
+        "session",
+        "lotSize",
+        "grossAmount",
+        "fee",
+        "setup",
+        "note",
+        "emotion",
+        "mistakeTag",
+        "chartUrl",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Authenticated user profile document (strictly owner-only read/write)"
+    },
+    "/users/{userId}/preferences/{prefId}": {
+      "schema": { "$ref": "#/entities/UserPreferences" },
+      "description": "User display preferences (currency mode, KHR rate, active account)"
+    },
+    "/users/{userId}/accounts/{accountId}": {
+      "schema": { "$ref": "#/entities/TradingAccount" },
+      "description": "User trading accounts with capital and auto-target configurations"
+    },
+    "/users/{userId}/entries/{entryId}": {
+      "schema": { "$ref": "#/entities/TradingEntry" },
+      "description": "User XAUUSD trades and income/expense ledger entries"
+    }
+  }
+}

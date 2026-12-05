@@ -1,0 +1,732 @@
+import React, { useMemo, useRef, useState } from 'react';
+import {
+  ArrowUpDown,
+  Download,
+  ExternalLink,
+  FileSpreadsheet,
+  Image as ImageIcon,
+  Pencil,
+  Plus,
+  Search,
+  Trash2,
+  Upload,
+} from 'lucide-react';
+import {
+  CurrencySettings,
+  EntryCategory,
+  PeriodStats,
+  TargetSettings,
+  TradeDirection,
+  TradingEntry,
+  TradingSession,
+} from '../types/trading';
+import {
+  EMOTION_GROUPS,
+  EMOTION_PRESETS,
+  MISTAKE_GROUPS,
+  MISTAKE_PRESETS,
+  SETUP_PRESETS,
+  exportToCSV,
+  exportToExcelWorkbook,
+  formatPercent,
+  formatPrimaryMoney,
+  formatSecondaryKHR,
+  formatSignedPrimaryMoney,
+  formatUSD,
+  getNetAmount,
+  getScreenshotMap,
+  getTodayISO,
+} from '../utils/tradingMath';
+import { NumberInput } from './NumberInput';
+import { useLanguage } from '../contexts/LanguageContext';
+
+interface ExcelSheetViewProps {
+  entries: TradingEntry[];
+  allEntries: TradingEntry[];
+  targets: TargetSettings;
+  stats: PeriodStats;
+  currency: CurrencySettings;
+  accountName: string;
+  activeAccountId: string;
+  onUpdateEntry: (id: string, patch: Partial<TradingEntry>) => void;
+  onEditEntry: (entry: TradingEntry) => void;
+  onDeleteEntry: (id: string) => void;
+  onQuickAddRow: () => void;
+  onImportEntries: (imported: TradingEntry[]) => void;
+}
+
+type SortKey = 'date' | 'net' | 'lotSize' | 'grossAmount';
+
+export const ExcelSheetView: React.FC<ExcelSheetViewProps> = ({
+  entries,
+  allEntries,
+  targets,
+  stats,
+  currency,
+  accountName,
+  activeAccountId,
+  onUpdateEntry,
+  onEditEntry,
+  onDeleteEntry,
+  onQuickAddRow,
+  onImportEntries,
+}) => {
+  const { t } = useLanguage();
+  const [search, setSearch] = useState('');
+  const [categoryFilter, setCategoryFilter] = useState<string>('ALL');
+  const [sortKey, setSortKey] = useState<SortKey>('date');
+  const [sortAsc, setSortAsc] = useState(false);
+  const [importMsg, setImportMsg] = useState<string | null>(null);
+  const fileInputRef = useRef<HTMLInputElement>(null);
+
+  const screenshotMap = useMemo(() => getScreenshotMap(), [entries]);
+
+  // Calculate cumulative equity chronologically for all entries so each row shows real balance after that entry
+  const equityMap = useMemo(() => {
+    const chrono = [...allEntries].sort((a, b) => a.date.localeCompare(b.date));
+    let running = targets.startingCapital;
+    const map = new Map<string, number>();
+    for (const item of chrono) {
+      running += getNetAmount(item);
+      map.set(item.id, running);
+    }
+    return map;
+  }, [allEntries, targets.startingCapital]);
+
+  const rows = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    const filtered = entries.filter((e) => {
+      if (categoryFilter !== 'ALL' && e.category !== categoryFilter) return false;
+      if (!q) return true;
+      return (
+        e.date.includes(q) ||
+        e.setup.toLowerCase().includes(q) ||
+        e.note.toLowerCase().includes(q) ||
+        (e.emotion || '').toLowerCase().includes(q) ||
+        (e.mistakeTag || '').toLowerCase().includes(q) ||
+        e.direction.toLowerCase().includes(q) ||
+        e.session.toLowerCase().includes(q)
+      );
+    });
+
+    return filtered.sort((a, b) => {
+      let cmp = 0;
+      if (sortKey === 'date') cmp = a.date.localeCompare(b.date);
+      else if (sortKey === 'net') cmp = getNetAmount(a) - getNetAmount(b);
+      else if (sortKey === 'lotSize') cmp = a.lotSize - b.lotSize;
+      else if (sortKey === 'grossAmount') cmp = a.grossAmount - b.grossAmount;
+      return sortAsc ? cmp : -cmp;
+    });
+  }, [entries, search, categoryFilter, sortKey, sortAsc]);
+
+  const totals = useMemo(() => {
+    let lots = 0;
+    let gross = 0;
+    let fees = 0;
+    let net = 0;
+    for (const r of rows) {
+      lots += Number(r.lotSize) || 0;
+      gross += r.grossAmount;
+      fees += Math.abs(r.fee);
+      net += getNetAmount(r);
+    }
+    const pct = targets.startingCapital > 0 ? (net / targets.startingCapital) * 100 : 0;
+    return { lots, gross, fees, net, pct };
+  }, [rows, targets.startingCapital]);
+
+  const toggleSort = (key: SortKey) => {
+    if (sortKey === key) setSortAsc(!sortAsc);
+    else {
+      setSortKey(key);
+      setSortAsc(false);
+    }
+  };
+
+  const handleFileImport = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    try {
+      const text = await file.text();
+      if (file.name.endsWith('.json')) {
+        const parsed = JSON.parse(text);
+        if (Array.isArray(parsed)) {
+          const normalized: TradingEntry[] = parsed.map((item, idx) => ({
+            ...item,
+            id: String(item.id || `imp-${Date.now()}-${idx}`),
+            accountId: activeAccountId,
+            date: /^\d{4}-\d{2}-\d{2}$/.test(String(item.date)) ? item.date : getTodayISO(),
+            emotion: String(item.emotion || ''),
+            mistakeTag: String(item.mistakeTag || ''),
+            chartUrl: String(item.chartUrl || ''),
+          }));
+          onImportEntries(normalized);
+          setImportMsg(`បាននាំចូល ${normalized.length} ជួរដោយជោគជ័យ!`);
+        }
+      } else {
+        const lines = text.split(/\r?\n/).filter((l) => l.trim().length > 0);
+        if (lines.length < 2) {
+          setImportMsg('ឯកសារ CSV មិនមានទិន្នន័យគ្រប់គ្រាន់ទេ។');
+          return;
+        }
+        const imported: TradingEntry[] = [];
+        for (let i = 1; i < lines.length; i++) {
+          const cols = lines[i].split(',').map((c) => c.replace(/^"|"$/g, '').trim());
+          if (cols.length < 9) continue;
+          imported.push({
+            id: `imp-${Date.now()}-${i}`,
+            accountId: activeAccountId,
+            date: /^\d{4}-\d{2}-\d{2}$/.test(cols[0]) ? cols[0] : getTodayISO(),
+            category: (Object.values(EntryCategory).includes(cols[1] as EntryCategory)
+              ? cols[1]
+              : EntryCategory.TRADE) as EntryCategory,
+            direction: (Object.values(TradeDirection).includes(cols[2] as TradeDirection)
+              ? cols[2]
+              : TradeDirection.BUY) as TradeDirection,
+            session: (Object.values(TradingSession).includes(cols[3] as TradingSession)
+              ? cols[3]
+              : TradingSession.LONDON) as TradingSession,
+            lotSize: Number(cols[4]) || 0.1,
+            entryPrice: cols[5] ? Number(cols[5]) : undefined,
+            exitPrice: cols[6] ? Number(cols[6]) : undefined,
+            pips: cols[7] ? Number(cols[7]) : undefined,
+            grossAmount: Number(cols[8]) || 0,
+            fee: Math.abs(Number(cols[9]) || 0),
+            setup: cols[12] || 'Imported',
+            note: cols[13] || '',
+            emotion: cols[14] || '',
+            mistakeTag: cols[15] || '',
+            chartUrl: cols[16] || '',
+          });
+        }
+        if (imported.length > 0) {
+          onImportEntries(imported);
+          setImportMsg(`បាននាំចូល ${imported.length} ជួរពី CSV!`);
+        }
+      }
+    } catch {
+      setImportMsg('មិនអាចអានឯកសារបានទេ សូមពិនិត្យទម្រង់ CSV/JSON។');
+    }
+    e.target.value = '';
+    setTimeout(() => setImportMsg(null), 4000);
+  };
+
+  const netKhrTotal = formatSecondaryKHR(totals.net, currency);
+
+  return (
+    <div className="bg-white rounded-2xl border border-slate-200 shadow-xs overflow-hidden">
+      {/* Excel Toolbar */}
+      <div className="p-4 border-b border-slate-200 bg-gradient-to-r from-emerald-50/70 via-white to-indigo-50/70 flex flex-wrap items-center justify-between gap-3">
+        <div className="flex items-center gap-3">
+          <div className="w-10 h-10 rounded-xl bg-gradient-to-br from-emerald-500 to-teal-600 text-white flex items-center justify-center shrink-0">
+            <FileSpreadsheet className="w-5 h-5" />
+          </div>
+          <div>
+            <h2 className="text-base font-bold text-slate-900">
+              {t('តារាង Excel កត់ត្រា XAUUSD Trading', 'XAUUSD Trading Excel Sheet')} · {accountName}
+            </h2>
+            <p className="text-xs text-slate-500">
+              {t(
+                'ចុចផ្ទាល់លើប្រអប់ណាមួយដើម្បីកែសម្រួលដូច Excel · រួមបញ្ចូល Emotion, កំហុស & រៀល (KHR)',
+                'Click any cell to edit inline · Includes Psychology, Mistakes & KHR conversion',
+              )}
+            </p>
+          </div>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            onClick={onQuickAddRow}
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-semibold text-white bg-indigo-600 hover:bg-indigo-700 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            <Plus className="w-4 h-4" />
+            {t('បន្ថែមជួរថ្មី', 'Add Row')}
+          </button>
+
+          <button
+            onClick={() =>
+              exportToExcelWorkbook(allEntries, targets, stats, accountName, currency.khrRate)
+            }
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-semibold text-white bg-emerald-600 hover:bg-emerald-700 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            <Download className="w-4 h-4" />
+            {t('ទាញយក Excel (.xlsx)', 'Export Excel (.xlsx)')}
+          </button>
+
+          <button
+            onClick={() => exportToCSV(rows, targets.startingCapital)}
+            className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-semibold text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            <Download className="w-3.5 h-3.5" />
+            CSV
+          </button>
+
+          <button
+            onClick={() => fileInputRef.current?.click()}
+            className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-semibold text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            <Upload className="w-3.5 h-3.5" />
+            {t('នាំចូល CSV/JSON', 'Import CSV/JSON')}
+          </button>
+          <input
+            ref={fileInputRef}
+            type="file"
+            accept=".csv,.json"
+            onChange={handleFileImport}
+            className="hidden"
+          />
+        </div>
+      </div>
+
+      {importMsg && (
+        <div className="px-4 py-2 bg-indigo-50 border-b border-indigo-200 text-xs font-medium text-indigo-800">
+          {importMsg}
+        </div>
+      )}
+
+      {/* Search & Category Filter Row */}
+      <div className="px-4 py-3 border-b border-slate-200 bg-slate-50/70 flex flex-wrap items-center justify-between gap-3">
+        <div className="flex flex-wrap items-center gap-1.5 bg-slate-200/70 p-1 rounded-xl">
+          {[
+            { id: 'ALL', label: t('ទាំងអស់', 'All') },
+            { id: EntryCategory.TRADE, label: t('ជួញដូរ XAUUSD', 'XAUUSD Trades') },
+            { id: EntryCategory.EXPENSE, label: t('ចំណាយ', 'Expenses') },
+            { id: EntryCategory.DEPOSIT, label: t('ដាក់ប្រាក់', 'Deposits') },
+            { id: EntryCategory.WITHDRAWAL, label: t('ដកប្រាក់', 'Withdrawals') },
+          ].map((tab) => (
+            <button
+              key={tab.id}
+              onClick={() => setCategoryFilter(tab.id)}
+              className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                categoryFilter === tab.id
+                  ? 'bg-white text-indigo-700 shadow-xs'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              {tab.label}
+            </button>
+          ))}
+        </div>
+
+        <div className="relative w-full sm:w-80">
+          <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+          <input
+            type="text"
+            value={search}
+            onChange={(e) => setSearch(e.target.value)}
+            placeholder={t('ស្វែងរកតាមថ្ងៃ, Setup, កំហុស ឬចំណាំ...', 'Search by date, setup, mistake, or note...')}
+            className="w-full pl-9 pr-3 py-1.5 rounded-xl bg-white border border-slate-200 text-xs text-slate-800 focus:outline-none focus:ring-2 focus:ring-indigo-500/30 focus:border-indigo-500"
+          />
+        </div>
+      </div>
+
+      {/* Spreadsheet Grid */}
+      <div className="overflow-x-auto max-h-[600px]">
+        <table className="w-full text-left border-collapse text-xs">
+          <thead className="sticky top-0 z-10 bg-slate-100 border-b border-slate-300 text-slate-700 font-semibold">
+            <tr>
+              <th className="py-2.5 px-2.5 border-r border-slate-200 text-center w-10">#</th>
+              <th className="py-2.5 px-2.5 border-r border-slate-200 min-w-[130px]">
+                <button
+                  onClick={() => toggleSort('date')}
+                  className="inline-flex items-center gap-1 hover:text-indigo-700 cursor-pointer"
+                >
+                  {t('កាលបរិច្ឆេទ', 'Date')}
+                  <ArrowUpDown className="w-3 h-3" />
+                </button>
+              </th>
+              <th className="py-2.5 px-2.5 border-r border-slate-200 min-w-[135px]">{t('ប្រភេទ', 'Type')}</th>
+              <th className="py-2.5 px-2.5 border-r border-slate-200 min-w-[80px]">{t('ទិសដៅ', 'Side')}</th>
+              <th className="py-2.5 px-2.5 border-r border-slate-200 min-w-[115px]">Session</th>
+              <th className="py-2.5 px-2.5 border-r border-slate-200 text-right min-w-[75px]">
+                <button
+                  onClick={() => toggleSort('lotSize')}
+                  className="inline-flex items-center gap-1 hover:text-indigo-700 cursor-pointer ml-auto"
+                >
+                  Lot
+                  <ArrowUpDown className="w-3 h-3" />
+                </button>
+              </th>
+              <th className="py-2.5 px-2.5 border-r border-slate-200 text-right min-w-[92px]">
+                <button
+                  onClick={() => toggleSort('grossAmount')}
+                  className="inline-flex items-center gap-1 hover:text-indigo-700 cursor-pointer ml-auto"
+                >
+                  {t('ដុល Gross ($)', 'Gross ($)')}
+                  <ArrowUpDown className="w-3 h-3" />
+                </button>
+              </th>
+              <th className="py-2.5 px-2.5 border-r border-slate-200 text-right min-w-[75px]">
+                Fee ($)
+              </th>
+              <th className="py-2.5 px-2.5 border-r border-slate-200 text-right min-w-[115px]">
+                <button
+                  onClick={() => toggleSort('net')}
+                  className="inline-flex items-center gap-1 hover:text-indigo-700 cursor-pointer ml-auto"
+                >
+                  {t('សុទ្ធ Net', 'Net')}
+                  <ArrowUpDown className="w-3 h-3" />
+                </button>
+              </th>
+              <th className="py-2.5 px-2.5 border-r border-slate-200 text-right min-w-[80px]">
+                {t('% ដើមទុន', '% Cap')}
+              </th>
+              <th className="py-2.5 px-2.5 border-r border-slate-200 text-right min-w-[115px]">
+                {t('សមតុល្យ', 'Equity')}
+              </th>
+              <th className="py-2.5 px-2.5 border-r border-slate-200 min-w-[150px]">{t('Setup / ប្រភព', 'Setup / Source')}</th>
+              <th className="py-2.5 px-2.5 border-r border-slate-200 min-w-[155px]">{t('អារម្មណ៍ Emotion', 'Psychology')}</th>
+              <th className="py-2.5 px-2.5 border-r border-slate-200 min-w-[160px]">{t('កំហុស Mistake', 'Mistake / Rule')}</th>
+              <th className="py-2.5 px-2.5 border-r border-slate-200 min-w-[175px]">{t('កំណត់ចំណាំ (Note)', 'Notes')}</th>
+              <th className="py-2.5 px-2 text-center w-24">{t('Chart / កែ / លុប', 'Actions')}</th>
+            </tr>
+          </thead>
+
+          <tbody className="divide-y divide-slate-200">
+            {rows.length === 0 ? (
+              <tr>
+                <td colSpan={16} className="py-10 text-center text-slate-400">
+                  {t(
+                    'រកមិនឃើញទិន្នន័យត្រូវនឹងការស្វែងរកទេ។ ចុច "+ បន្ថែមជួរថ្មី" ដើម្បីកត់ត្រា។',
+                    'No matching rows found. Click "+ Add Row" to create an entry.',
+                  )}
+                </td>
+              </tr>
+            ) : (
+              rows.map((entry, idx) => {
+                const net = getNetAmount(entry);
+                const pct =
+                  targets.startingCapital > 0 ? (net / targets.startingCapital) * 100 : 0;
+                const equity = equityMap.get(entry.id) ?? targets.startingCapital;
+                const isTrade = entry.category === EntryCategory.TRADE;
+                const netKhr = formatSecondaryKHR(net, currency);
+                const eqKhr = formatSecondaryKHR(equity, currency);
+                const hasScreenshot = Boolean(screenshotMap[entry.id]);
+
+                return (
+                  <tr
+                    key={entry.id}
+                    className={`hover:bg-indigo-50/35 transition-colors ${
+                      idx % 2 === 1 ? 'bg-slate-50/40' : 'bg-white'
+                    }`}
+                  >
+                    <td className="py-1.5 px-2 border-r border-slate-200 text-center font-mono text-slate-400 tabular-nums">
+                      {idx + 1}
+                    </td>
+
+                    {/* Date */}
+                    <td className="p-1 border-r border-slate-200">
+                      <input
+                        type="date"
+                        value={entry.date}
+                        onChange={(e) => onUpdateEntry(entry.id, { date: e.target.value })}
+                        className="w-full px-1.5 py-1 rounded bg-transparent hover:bg-white focus:bg-white focus:outline-none focus:ring-1 focus:ring-indigo-500 font-mono tabular-nums text-slate-800"
+                      />
+                    </td>
+
+                    {/* Category */}
+                    <td className="p-1 border-r border-slate-200">
+                      <select
+                        value={entry.category}
+                        onChange={(e) => {
+                          const cat = e.target.value as EntryCategory;
+                          onUpdateEntry(entry.id, {
+                            category: cat,
+                            direction:
+                              cat === EntryCategory.TRADE
+                                ? entry.direction === TradeDirection.NONE
+                                  ? TradeDirection.BUY
+                                  : entry.direction
+                                : TradeDirection.NONE,
+                            lotSize: cat === EntryCategory.TRADE ? entry.lotSize || 0.1 : 0,
+                          });
+                        }}
+                        className="w-full px-1.5 py-1 rounded bg-transparent hover:bg-white focus:bg-white focus:outline-none focus:ring-1 focus:ring-indigo-500 text-slate-800 font-medium"
+                      >
+                        <option value={EntryCategory.TRADE}>ជួញដូរ XAUUSD</option>
+                        <option value={EntryCategory.EXPENSE}>ចំណាយផ្សេងៗ</option>
+                        <option value={EntryCategory.DEPOSIT}>ដាក់ប្រាក់</option>
+                        <option value={EntryCategory.WITHDRAWAL}>ដកប្រាក់</option>
+                      </select>
+                    </td>
+
+                    {/* Direction */}
+                    <td className="p-1 border-r border-slate-200">
+                      {isTrade ? (
+                        <select
+                          value={entry.direction}
+                          onChange={(e) =>
+                            onUpdateEntry(entry.id, {
+                              direction: e.target.value as TradeDirection,
+                            })
+                          }
+                          className={`w-full px-1.5 py-1 rounded bg-transparent hover:bg-white focus:bg-white focus:outline-none focus:ring-1 focus:ring-indigo-500 font-bold ${
+                            entry.direction === TradeDirection.BUY
+                              ? 'text-emerald-700'
+                              : 'text-rose-700'
+                          }`}
+                        >
+                          <option value={TradeDirection.BUY}>BUY</option>
+                          <option value={TradeDirection.SELL}>SELL</option>
+                        </select>
+                      ) : (
+                        <span className="block px-2 text-slate-400">-</span>
+                      )}
+                    </td>
+
+                    {/* Session */}
+                    <td className="p-1 border-r border-slate-200">
+                      <select
+                        value={entry.session}
+                        onChange={(e) =>
+                          onUpdateEntry(entry.id, { session: e.target.value as TradingSession })
+                        }
+                        className="w-full px-1.5 py-1 rounded bg-transparent hover:bg-white focus:bg-white focus:outline-none focus:ring-1 focus:ring-indigo-500 text-slate-700"
+                      >
+                        <option value={TradingSession.LONDON}>London</option>
+                        <option value={TradingSession.NEW_YORK}>New York</option>
+                        <option value={TradingSession.OVERLAP}>LDN-NY Overlap</option>
+                        <option value={TradingSession.ASIAN}>Asian</option>
+                        <option value={TradingSession.GENERAL}>ទូទៅ</option>
+                      </select>
+                    </td>
+
+                    {/* Lot */}
+                    <td className="p-1 border-r border-slate-200">
+                      <NumberInput
+                        step="0.01"
+                        min={0}
+                        value={entry.lotSize}
+                        disabled={!isTrade}
+                        onChange={(val) => onUpdateEntry(entry.id, { lotSize: val })}
+                        className="w-full px-1.5 py-1 rounded bg-transparent hover:bg-white focus:bg-white focus:outline-none focus:ring-1 focus:ring-indigo-500 text-right font-mono tabular-nums text-slate-800 disabled:opacity-40"
+                      />
+                    </td>
+
+                    {/* Gross Amount */}
+                    <td className="p-1 border-r border-slate-200">
+                      <NumberInput
+                        step="any"
+                        value={entry.grossAmount}
+                        onChange={(val) => onUpdateEntry(entry.id, { grossAmount: val })}
+                        className={`w-full px-1.5 py-1 rounded bg-transparent hover:bg-white focus:bg-white focus:outline-none focus:ring-1 focus:ring-indigo-500 text-right font-mono tabular-nums font-semibold ${
+                          entry.grossAmount >= 0 ? 'text-emerald-700' : 'text-rose-700'
+                        }`}
+                      />
+                    </td>
+
+                    {/* Fee */}
+                    <td className="p-1 border-r border-slate-200">
+                      <NumberInput
+                        step="any"
+                        min={0}
+                        value={entry.fee}
+                        onChange={(val) => onUpdateEntry(entry.id, { fee: val })}
+                        className="w-full px-1.5 py-1 rounded bg-transparent hover:bg-white focus:bg-white focus:outline-none focus:ring-1 focus:ring-indigo-500 text-right font-mono tabular-nums text-slate-600"
+                      />
+                    </td>
+
+                    {/* Computed Net */}
+                    <td
+                      className={`py-1.5 px-2.5 border-r border-slate-200 text-right font-mono tabular-nums font-bold ${
+                        net >= 0 ? 'text-emerald-600 bg-emerald-50/40' : 'text-rose-600 bg-rose-50/40'
+                      }`}
+                    >
+                      <div>{formatSignedPrimaryMoney(net, currency)}</div>
+                      {netKhr && <div className="text-[10px] font-normal text-slate-500">{netKhr}</div>}
+                    </td>
+
+                    {/* Computed % */}
+                    <td
+                      className={`py-1.5 px-2.5 border-r border-slate-200 text-right font-mono tabular-nums font-semibold ${
+                        pct >= 0 ? 'text-emerald-700' : 'text-rose-700'
+                      }`}
+                    >
+                      {formatPercent(pct, true)}
+                    </td>
+
+                    {/* Running Equity */}
+                    <td className="py-1.5 px-2.5 border-r border-slate-200 text-right font-mono tabular-nums font-semibold text-indigo-700">
+                      <div>{formatPrimaryMoney(equity, currency)}</div>
+                      {eqKhr && (
+                        <div className="text-[10px] font-normal text-slate-500">
+                          {eqKhr.replace(/^\+/, '')}
+                        </div>
+                      )}
+                    </td>
+
+                    {/* Setup */}
+                    <td className="p-1 border-r border-slate-200">
+                      <input
+                        type="text"
+                        list="setup-presets-list"
+                        value={entry.setup}
+                        onChange={(e) => onUpdateEntry(entry.id, { setup: e.target.value })}
+                        className="w-full px-1.5 py-1 rounded bg-transparent hover:bg-white focus:bg-white focus:outline-none focus:ring-1 focus:ring-indigo-500 text-slate-800"
+                      />
+                    </td>
+
+                    {/* Emotion */}
+                    <td className="p-1 border-r border-slate-200">
+                      <select
+                        value={entry.emotion || ''}
+                        onChange={(e) => onUpdateEntry(entry.id, { emotion: e.target.value })}
+                        className="w-full px-1.5 py-1 rounded bg-transparent hover:bg-white focus:bg-white focus:outline-none focus:ring-1 focus:ring-indigo-500 text-slate-700"
+                      >
+                        <option value="">-- អារម្មណ៍ --</option>
+                        <optgroup label="អារម្មណ៍ល្អ / មានវិន័យ">
+                          {EMOTION_GROUPS.positive.map((em) => (
+                            <option key={em} value={em}>
+                              {em}
+                            </option>
+                          ))}
+                        </optgroup>
+                        <optgroup label="អារម្មណ៍ប៉ះពាល់ការជួញដូរ">
+                          {EMOTION_GROUPS.negative.map((em) => (
+                            <option key={em} value={em}>
+                              {em}
+                            </option>
+                          ))}
+                        </optgroup>
+                        {entry.emotion && !EMOTION_PRESETS.includes(entry.emotion) && (
+                          <option value={entry.emotion}>{entry.emotion}</option>
+                        )}
+                      </select>
+                    </td>
+
+                    {/* Mistake Tag */}
+                    <td className="p-1 border-r border-slate-200">
+                      <select
+                        value={entry.mistakeTag || ''}
+                        onChange={(e) => onUpdateEntry(entry.id, { mistakeTag: e.target.value })}
+                        className={`w-full px-1.5 py-1 rounded bg-transparent hover:bg-white focus:bg-white focus:outline-none focus:ring-1 focus:ring-indigo-500 ${
+                          entry.mistakeTag &&
+                          !MISTAKE_GROUPS.disciplined.includes(entry.mistakeTag)
+                            ? 'text-amber-700 font-medium'
+                            : 'text-slate-700'
+                        }`}
+                      >
+                        <option value="">-- កំហុស/វិន័យ --</option>
+                        <optgroup label="វិន័យល្អ (Disciplined)">
+                          {MISTAKE_GROUPS.disciplined.map((m) => (
+                            <option key={m} value={m}>
+                              {m}
+                            </option>
+                          ))}
+                        </optgroup>
+                        <optgroup label="កំហុសគួរជៀសវាង (Mistakes)">
+                          {MISTAKE_GROUPS.mistakes.map((m) => (
+                            <option key={m} value={m}>
+                              {m}
+                            </option>
+                          ))}
+                        </optgroup>
+                        {entry.mistakeTag && !MISTAKE_PRESETS.includes(entry.mistakeTag) && (
+                          <option value={entry.mistakeTag}>{entry.mistakeTag}</option>
+                        )}
+                      </select>
+                    </td>
+
+                    {/* Note */}
+                    <td className="p-1 border-r border-slate-200">
+                      <input
+                        type="text"
+                        value={entry.note}
+                        onChange={(e) => onUpdateEntry(entry.id, { note: e.target.value })}
+                        placeholder="បន្ថែមចំណាំ..."
+                        className="w-full px-1.5 py-1 rounded bg-transparent hover:bg-white focus:bg-white focus:outline-none focus:ring-1 focus:ring-indigo-500 text-slate-600"
+                      />
+                    </td>
+
+                    {/* Chart / Edit / Delete */}
+                    <td className="py-1.5 px-2 text-center whitespace-nowrap">
+                      <div className="inline-flex items-center gap-0.5">
+                        {hasScreenshot && (
+                          <button
+                            onClick={() => onEditEntry(entry)}
+                            title="មានរូបភាព Chart Screenshot — ចុចដើម្បីមើល"
+                            className="p-1.5 rounded-lg text-emerald-600 hover:bg-emerald-50 transition-colors cursor-pointer"
+                          >
+                            <ImageIcon className="w-3.5 h-3.5" />
+                          </button>
+                        )}
+                        {entry.chartUrl && (
+                          <a
+                            href={entry.chartUrl}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            title="បើកតំណ TradingView Chart"
+                            className="p-1.5 rounded-lg text-indigo-600 hover:bg-indigo-50 transition-colors"
+                          >
+                            <ExternalLink className="w-3.5 h-3.5" />
+                          </a>
+                        )}
+                        <button
+                          onClick={() => onEditEntry(entry)}
+                          title="បើកផ្ទាំងកែសម្រួលលម្អិត"
+                          className="p-1.5 rounded-lg text-slate-400 hover:text-indigo-700 hover:bg-indigo-50 transition-colors cursor-pointer"
+                        >
+                          <Pencil className="w-3.5 h-3.5" />
+                        </button>
+                        <button
+                          onClick={() => onDeleteEntry(entry.id)}
+                          title="លុបជួរនេះ"
+                          className="p-1.5 rounded-lg text-slate-400 hover:text-rose-600 hover:bg-rose-50 transition-colors cursor-pointer"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    </td>
+                  </tr>
+                );
+              })
+            )}
+          </tbody>
+
+          {/* Grand Total Footer */}
+          <tfoot className="sticky bottom-0 z-10 bg-slate-900 text-white font-semibold border-t-2 border-slate-700">
+            <tr>
+              <td colSpan={5} className="py-3 px-4 text-xs">
+                {t(`សរុបរួម (Grand Total · ${rows.length} ជួរ)`, `Grand Total · ${rows.length} rows`)}
+              </td>
+              <td className="py-3 px-2.5 text-right font-mono tabular-nums text-xs">
+                {totals.lots.toFixed(2)}
+              </td>
+              <td className="py-3 px-2.5 text-right font-mono tabular-nums text-xs">
+                {formatSignedPrimaryMoney(totals.gross, currency)}
+              </td>
+              <td className="py-3 px-2.5 text-right font-mono tabular-nums text-xs text-amber-300">
+                -{formatUSD(totals.fees)}
+              </td>
+              <td
+                className={`py-3 px-2.5 text-right font-mono tabular-nums text-xs font-bold ${
+                  totals.net >= 0 ? 'text-emerald-400' : 'text-rose-400'
+                }`}
+              >
+                <div>{formatSignedPrimaryMoney(totals.net, currency)}</div>
+                {netKhrTotal && (
+                  <div className="text-[10px] font-normal text-slate-300">{netKhrTotal}</div>
+                )}
+              </td>
+              <td
+                className={`py-3 px-2.5 text-right font-mono tabular-nums text-xs font-bold ${
+                  totals.pct >= 0 ? 'text-emerald-400' : 'text-rose-400'
+                }`}
+              >
+                {formatPercent(totals.pct, true)}
+              </td>
+              <td colSpan={6} className="py-3 px-4 text-right text-xs text-slate-300 font-mono tabular-nums">
+                {t('សមតុល្យចុងក្រោយ:', 'Ending Equity:')} {formatPrimaryMoney(stats.currentEquity, currency)}
+              </td>
+            </tr>
+          </tfoot>
+        </table>
+      </div>
+
+      <datalist id="setup-presets-list">
+        {SETUP_PRESETS.map((s) => (
+          <option key={s} value={s} />
+        ))}
+      </datalist>
+    </div>
+  );
+};
