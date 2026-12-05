@@ -11,8 +11,12 @@ import {
   Copy,
   Download,
   ExternalLink,
+  Eye,
+  EyeOff,
   HardDrive,
+  KeyRound,
   Link2,
+  Lock,
   LogIn,
   LogOut,
   QrCode,
@@ -61,12 +65,16 @@ interface CloudSyncModalProps {
     activeAccountId: string;
   };
   maxTradesPerDay: number;
+  hasAppPassword: boolean;
   onClose: () => void;
   onClearIncomingSync: () => void;
   onGoogleSignIn: () => void;
   onGoogleSignOut: () => void;
   onSyncNow: () => Promise<void>;
   onRestoreBackup: (payload: JournalBackupPayload, mode: 'MERGE' | 'REPLACE') => Promise<void>;
+  onSetAppPassword: (newPassword: string) => Promise<void>;
+  onRemoveAppPassword: () => Promise<void>;
+  onLockAppNow: () => void;
 }
 
 export const CloudSyncModal: React.FC<CloudSyncModalProps> = ({
@@ -85,12 +93,16 @@ export const CloudSyncModal: React.FC<CloudSyncModalProps> = ({
   entries,
   prefs,
   maxTradesPerDay,
+  hasAppPassword,
   onClose,
   onClearIncomingSync,
   onGoogleSignIn,
   onGoogleSignOut,
   onSyncNow,
   onRestoreBackup,
+  onSetAppPassword,
+  onRemoveAppPassword,
+  onLockAppNow,
 }) => {
   const { t } = useLanguage();
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -107,6 +119,11 @@ export const CloudSyncModal: React.FC<CloudSyncModalProps> = ({
   const [appQrDataUrl, setAppQrDataUrl] = useState<string | null>(null);
   const [dataQrDataUrl, setDataQrDataUrl] = useState<string | null>(null);
   const [dataQrTooLarge, setDataQrTooLarge] = useState(false);
+
+  const [newAppPassword, setNewAppPassword] = useState('');
+  const [confirmAppPassword, setConfirmAppPassword] = useState('');
+  const [showAppPassword, setShowAppPassword] = useState(false);
+  const [isSavingPassword, setIsSavingPassword] = useState(false);
 
   const currentOriginUrl =
     typeof window !== 'undefined'
@@ -333,6 +350,72 @@ export const CloudSyncModal: React.FC<CloudSyncModalProps> = ({
       );
     } finally {
       setIsRestoring(false);
+    }
+  };
+
+  const handleSaveNewPassword = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setBackupError(null);
+    setBackupSuccess(null);
+    const trimmed = newAppPassword.trim();
+    if (trimmed.length < 4) {
+      setBackupError(
+        t(
+          'ពាក្យសម្ងាត់ត្រូវមានយ៉ាងតិច ៤ តួ ឬ ៤ ខ្ទង់។',
+          'Password must be at least 4 characters.',
+        ),
+      );
+      return;
+    }
+    if (trimmed !== confirmAppPassword.trim()) {
+      setBackupError(
+        t(
+          'ពាក្យសម្ងាត់ទាំងពីរមិនដូចគ្នាទេ សូមពិនិត្យម្ដងទៀត។',
+          'Passwords do not match. Please try again.',
+        ),
+      );
+      return;
+    }
+    setIsSavingPassword(true);
+    try {
+      await onSetAppPassword(trimmed);
+      setNewAppPassword('');
+      setConfirmAppPassword('');
+      setBackupSuccess(
+        t(
+          'បានរក្សាទុកពាក្យសម្ងាត់ការពារ ២ ជាន់ (Password + Gmail) ហើយ Sync ទៅទូរស័ព្ទរួចរាល់!',
+          'App Password saved and synced across PC & Phone!',
+        ),
+      );
+    } catch (err) {
+      setBackupError(
+        err instanceof Error
+          ? err.message
+          : t('មិនអាចរក្សាទុកពាក្យសម្ងាត់បានទេ។', 'Failed to save password.'),
+      );
+    } finally {
+      setIsSavingPassword(false);
+    }
+  };
+
+  const handleClearPassword = async () => {
+    setBackupError(null);
+    setBackupSuccess(null);
+    setIsSavingPassword(true);
+    try {
+      await onRemoveAppPassword();
+      setBackupSuccess(
+        t(
+          'បានដកពាក្យសម្ងាត់ចេញហើយ (នៅប្រើការផ្ទៀងផ្ទាត់ Gmail ដដែល)។',
+          'App Password removed (Gmail verification remains active).',
+        ),
+      );
+    } catch (err) {
+      setBackupError(
+        err instanceof Error ? err.message : t('មិនអាចដកពាក្យសម្ងាត់បានទេ។', 'Failed to remove password.'),
+      );
+    } finally {
+      setIsSavingPassword(false);
     }
   };
 
@@ -615,6 +698,110 @@ export const CloudSyncModal: React.FC<CloudSyncModalProps> = ({
                 </button>
               )}
             </div>
+          </div>
+
+          {/* 1B. Two-Factor App Password Lock (Password + Gmail) */}
+          <div className="rounded-2xl border border-amber-200 bg-amber-50/40 p-4 space-y-3">
+            <div className="flex flex-wrap items-start justify-between gap-2">
+              <div className="flex items-start gap-3">
+                <div className="w-9 h-9 rounded-xl bg-amber-500 text-white flex items-center justify-center shrink-0">
+                  <KeyRound className="w-4 h-4" />
+                </div>
+                <div>
+                  <h3 className="text-sm font-bold text-slate-900">
+                    {t('ពាក្យសម្ងាត់ការពារ ២ ជាន់ (Password + Gmail)', '2-Layer Security (Password + Gmail)')}
+                  </h3>
+                  <p className="text-xs text-slate-600 mt-0.5 leading-relaxed">
+                    {hasAppPassword
+                      ? t(
+                          'បានបើកដំណើរការ! ទោះបីភ្ជាប់ Gmail រួចហើយ ក៏ត្រូវបញ្ចូល Password ម្ដងទៀតពេលបើកកម្មវិធីថ្មី (ទាំងលើកុំព្យូទ័រ និងទូរស័ព្ទ)។',
+                          'Enabled! Both Gmail verification and your personal Password are required on new sessions across PC & Phone.',
+                        )
+                      : t(
+                          'កំណត់ពាក្យសម្ងាត់ផ្ទាល់ខ្លួនបន្ថែមពីលើ Gmail ដើម្បីការពារទិន្នន័យកុំឱ្យអ្នកដទៃបើកមើលបាន។',
+                          'Set a personal password on top of Gmail verification for 2-layer protection.',
+                        )}
+                  </p>
+                </div>
+              </div>
+              <span
+                className={`text-[11px] font-bold px-2 py-0.5 rounded-lg whitespace-nowrap ${
+                  hasAppPassword ? 'bg-emerald-100 text-emerald-800' : 'bg-slate-200 text-slate-700'
+                }`}
+              >
+                {hasAppPassword ? t('Password សកម្ម', 'Password Active') : t('មិនទាន់កំណត់', 'Not Set')}
+              </span>
+            </div>
+
+            <form onSubmit={(e) => void handleSaveNewPassword(e)} className="space-y-2.5">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                <div className="relative">
+                  <input
+                    type={showAppPassword ? 'text' : 'password'}
+                    value={newAppPassword}
+                    onChange={(e) => setNewAppPassword(e.target.value)}
+                    placeholder={
+                      hasAppPassword
+                        ? t('ពាក្យសម្ងាត់ថ្មី (យ៉ាងតិច 4 ខ្ទង់)', 'New password (min 4 chars)')
+                        : t('បង្កើតពាក្យសម្ងាត់ (យ៉ាងតិច 4 ខ្ទង់)', 'Create password (min 4 chars)')
+                    }
+                    className="w-full px-3 py-2 pr-9 rounded-xl border border-amber-200 bg-white text-xs text-slate-900 focus:outline-none focus:ring-2 focus:ring-amber-500/30"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowAppPassword((prev) => !prev)}
+                    aria-label={t('បង្ហាញ/លាក់ពាក្យសម្ងាត់', 'Toggle password visibility')}
+                    className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 cursor-pointer"
+                  >
+                    {showAppPassword ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                  </button>
+                </div>
+                <input
+                  type={showAppPassword ? 'text' : 'password'}
+                  value={confirmAppPassword}
+                  onChange={(e) => setConfirmAppPassword(e.target.value)}
+                  placeholder={t('បញ្ជាក់ពាក្យសម្ងាត់ម្ដងទៀត', 'Confirm password')}
+                  className="w-full px-3 py-2 rounded-xl border border-amber-200 bg-white text-xs text-slate-900 focus:outline-none focus:ring-2 focus:ring-amber-500/30"
+                />
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="submit"
+                  disabled={isSavingPassword}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-amber-600 text-white hover:bg-amber-700 text-xs font-bold cursor-pointer disabled:opacity-60"
+                >
+                  <KeyRound className="w-3.5 h-3.5" />
+                  {hasAppPassword
+                    ? t('ផ្លាស់ប្តូរពាក្យសម្ងាត់', 'Update Password')
+                    : t('បើកប្រើពាក្យសម្ងាត់', 'Enable Password Lock')}
+                </button>
+
+                {hasAppPassword && (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onClose();
+                        onLockAppNow();
+                      }}
+                      className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-slate-900 text-white hover:bg-slate-800 text-xs font-semibold cursor-pointer"
+                    >
+                      <Lock className="w-3.5 h-3.5" />
+                      {t('ចាក់សោឥឡូវនេះ', 'Lock Screen Now')}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={isSavingPassword}
+                      onClick={() => void handleClearPassword()}
+                      className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border border-rose-200 bg-white hover:bg-rose-50 text-rose-700 text-xs font-semibold cursor-pointer disabled:opacity-60"
+                    >
+                      {t('ដក Password ចេញ', 'Remove Password')}
+                    </button>
+                  </>
+                )}
+              </div>
+            </form>
           </div>
 
           {/* 2. QR Code Phone Connection (Scan with Phone Camera) */}

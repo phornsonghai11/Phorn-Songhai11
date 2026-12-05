@@ -23,6 +23,8 @@
         "currencyMode": { "type": "string", "enum": ["USD", "BOTH", "KHR"], "maxLength": 10 },
         "khrRate": { "type": "number" },
         "activeAccountId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "lockPasswordHash": { "type": "string", "maxLength": 128 },
+        "lockPasswordSalt": { "type": "string", "maxLength": 64 },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["ownerId", "currencyMode", "khrRate", "activeAccountId", "updatedAt"]

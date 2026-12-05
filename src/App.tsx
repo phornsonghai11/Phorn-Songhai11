@@ -20,9 +20,13 @@ import {
   AlertTriangle,
   Briefcase,
   CalendarDays,
+  CheckCircle2,
   Clock,
   Cloud,
   Download,
+  Eye,
+  EyeOff,
+  KeyRound,
   Languages,
   Lock,
   LogIn,
@@ -94,6 +98,16 @@ import {
   loadVaultSnapshot,
   saveVaultSnapshot,
 } from './utils/syncBackup';
+import {
+  LockCredentials,
+  createPasswordSalt,
+  hashPassword,
+  isSessionUnlocked,
+  loadLocalLockMeta,
+  saveLocalLockMeta,
+  setSessionUnlocked,
+  verifyPassword,
+} from './utils/passwordLock';
 import { useLanguage } from './contexts/LanguageContext';
 
 const STORAGE_ACCOUNTS_KEY = 'xauusd_ledger_accounts_v1';
@@ -319,11 +333,22 @@ export default function App() {
   const [isManualSyncing, setIsManualSyncing] = useState(false);
   const [lastSyncedAt, setLastSyncedAt] = useState<Date | null>(null);
   const [syncNotice, setSyncNotice] = useState<string | null>(null);
+  const [lockCreds, setLockCreds] = useState<LockCredentials | null>(loadLocalLockMeta);
+  const [prefsLoadedFromCloud, setPrefsLoadedFromCloud] = useState(false);
+  const [isPasswordUnlocked, setIsPasswordUnlocked] = useState<boolean>(isSessionUnlocked);
+  const [forceResetPassword, setForceResetPassword] = useState(false);
+  const [passwordInput, setPasswordInput] = useState('');
+  const [confirmPasswordInput, setConfirmPasswordInput] = useState('');
+  const [showPassword, setShowPassword] = useState(false);
+  const [passwordError, setPasswordError] = useState<string | null>(null);
+  const [isPasswordBusy, setIsPasswordBusy] = useState(false);
 
   const hasCloudPrefsRef = useRef(false);
+  const lockCredsRef = useRef(lockCreds);
   const accountsRef = useRef(accounts);
   const entriesRef = useRef(entries);
   const prefsRef = useRef(prefs);
+  lockCredsRef.current = lockCreds;
   accountsRef.current = accounts;
   entriesRef.current = entries;
   prefsRef.current = prefs;
@@ -475,6 +500,7 @@ export default function App() {
       if (!currentUser) {
         setUser(null);
         setAuthReady(true);
+        setPrefsLoadedFromCloud(false);
         return;
       }
 
@@ -654,6 +680,7 @@ export default function App() {
       unsubPrefs = onSnapshot(
         prefDocRef,
         (snap) => {
+          setPrefsLoadedFromCloud(true);
           if (snap.exists()) {
             hasCloudPrefsRef.current = true;
             const d = snap.data();
@@ -664,10 +691,21 @@ export default function App() {
               khrRate: Number(d.khrRate) || 4100,
               activeAccountId: String(d.activeAccountId || 'acc-real'),
             });
+            const cloudHash = typeof d.lockPasswordHash === 'string' ? d.lockPasswordHash : '';
+            const cloudSalt = typeof d.lockPasswordSalt === 'string' ? d.lockPasswordSalt : '';
+            if (cloudHash && cloudSalt) {
+              const creds = { hash: cloudHash, salt: cloudSalt };
+              setLockCreds(creds);
+              saveLocalLockMeta(creds);
+            } else {
+              setLockCreds(null);
+              saveLocalLockMeta(null);
+            }
             setLastSyncedAt(new Date());
           }
         },
         (error) => {
+          setPrefsLoadedFromCloud(true);
           handleFirestoreError(error, OperationType.GET, `users/${uid}/preferences/main`);
         },
       );
@@ -809,6 +847,12 @@ export default function App() {
             currencyMode: nextPrefs.currencyMode,
             khrRate: Math.min(100000, Math.max(100, Number(nextPrefs.khrRate) || 4100)),
             activeAccountId: sanitizeId(nextPrefs.activeAccountId, 'acc'),
+            ...(lockCredsRef.current
+              ? {
+                  lockPasswordHash: lockCredsRef.current.hash,
+                  lockPasswordSalt: lockCredsRef.current.salt,
+                }
+              : {}),
             updatedAt: serverTimestamp(),
           });
           hasCloudPrefsRef.current = true;
@@ -1449,10 +1493,160 @@ export default function App() {
   const handleGoogleSignOut = async () => {
     setAuthError(null);
     setSyncNotice(null);
+    setSessionUnlocked(false);
+    setIsPasswordUnlocked(false);
+    setForceResetPassword(false);
+    setPasswordInput('');
+    setConfirmPasswordInput('');
+    setPasswordError(null);
     try {
       await signOut(auth);
     } catch (err) {
       setAuthError(err instanceof Error ? err.message : 'មានបញ្ហាក្នុងការចាកចេញ។');
+    }
+  };
+
+  const handleSetAppPassword = async (newPassword: string) => {
+    if (!user) return;
+    const salt = createPasswordSalt();
+    const hash = await hashPassword(newPassword, salt);
+    const creds: LockCredentials = { hash, salt };
+    const prefRef = doc(db, 'users', user.uid, 'preferences', 'main');
+    try {
+      if (!hasCloudPrefsRef.current) {
+        await setDoc(prefRef, {
+          ownerId: user.uid,
+          currencyMode: prefsRef.current.currencyMode,
+          khrRate: Math.min(100000, Math.max(100, Number(prefsRef.current.khrRate) || 4100)),
+          activeAccountId: sanitizeId(prefsRef.current.activeAccountId, 'acc'),
+          lockPasswordHash: hash,
+          lockPasswordSalt: salt,
+          updatedAt: serverTimestamp(),
+        });
+        hasCloudPrefsRef.current = true;
+      } else {
+        await updateDoc(prefRef, {
+          lockPasswordHash: hash,
+          lockPasswordSalt: salt,
+          updatedAt: serverTimestamp(),
+        });
+      }
+      setLockCreds(creds);
+      saveLocalLockMeta(creds);
+      setSessionUnlocked(true);
+      setIsPasswordUnlocked(true);
+      setForceResetPassword(false);
+      setPasswordInput('');
+      setConfirmPasswordInput('');
+      setPasswordError(null);
+      setLastSyncedAt(new Date());
+    } catch (err) {
+      handleFirestoreError(err, OperationType.WRITE, `users/${user.uid}/preferences/main`);
+    }
+  };
+
+  const handleRemoveAppPassword = async () => {
+    if (!user) return;
+    const prefRef = doc(db, 'users', user.uid, 'preferences', 'main');
+    try {
+      if (hasCloudPrefsRef.current) {
+        await updateDoc(prefRef, {
+          lockPasswordHash: '',
+          lockPasswordSalt: '',
+          updatedAt: serverTimestamp(),
+        });
+      }
+      setLockCreds(null);
+      saveLocalLockMeta(null);
+      setSessionUnlocked(true);
+      setIsPasswordUnlocked(true);
+      setForceResetPassword(false);
+      setPasswordInput('');
+      setPasswordError(null);
+      setLastSyncedAt(new Date());
+    } catch (err) {
+      handleFirestoreError(err, OperationType.WRITE, `users/${user.uid}/preferences/main`);
+    }
+  };
+
+  const handleLockAppNow = () => {
+    setSessionUnlocked(false);
+    setIsPasswordUnlocked(false);
+    setForceResetPassword(false);
+    setPasswordInput('');
+    setConfirmPasswordInput('');
+    setPasswordError(null);
+  };
+
+  const handleUnlockWithPassword = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!lockCreds) return;
+    setPasswordError(null);
+    setIsPasswordBusy(true);
+    try {
+      const ok = await verifyPassword(passwordInput.trim(), lockCreds.salt, lockCreds.hash);
+      if (!ok) {
+        setPasswordError(
+          t('ពាក្យសម្ងាត់មិនត្រឹមត្រូវទេ សូមសាកល្បងម្ដងទៀត!', 'Incorrect password. Please try again.'),
+        );
+        return;
+      }
+      setSessionUnlocked(true);
+      setIsPasswordUnlocked(true);
+      setPasswordInput('');
+    } finally {
+      setIsPasswordBusy(false);
+    }
+  };
+
+  const handleCreatePasswordOnLockScreen = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setPasswordError(null);
+    const trimmed = passwordInput.trim();
+    if (trimmed.length < 4) {
+      setPasswordError(
+        t('ពាក្យសម្ងាត់ត្រូវមានយ៉ាងតិច ៤ តួ ឬ ៤ ខ្ទង់។', 'Password must be at least 4 characters.'),
+      );
+      return;
+    }
+    if (trimmed !== confirmPasswordInput.trim()) {
+      setPasswordError(
+        t('ពាក្យសម្ងាត់ទាំងពីរមិនដូចគ្នាទេ។', 'Passwords do not match.'),
+      );
+      return;
+    }
+    setIsPasswordBusy(true);
+    try {
+      await handleSetAppPassword(trimmed);
+    } catch (err) {
+      setPasswordError(
+        err instanceof Error ? err.message : t('មិនអាចរក្សាទុកពាក្យសម្ងាត់បានទេ។', 'Failed to save password.'),
+      );
+    } finally {
+      setIsPasswordBusy(false);
+    }
+  };
+
+  const handleResetPasswordViaGmail = async () => {
+    setPasswordError(null);
+    setIsAuthBusy(true);
+    try {
+      const result = await signInWithPopup(auth, googleProvider);
+      const email = (result.user.email || '').trim().toLowerCase();
+      if (result.user.emailVerified && email === OWNER_EMAIL) {
+        setForceResetPassword(true);
+        setPasswordInput('');
+        setConfirmPasswordInput('');
+      }
+    } catch (err) {
+      const code = (err as { code?: string })?.code;
+      setPasswordError(
+        code === 'auth/popup-blocked'
+          ? t('Browser បានបិទផ្ទាំង Popup សូមអនុញ្ញាត Popup រួចសាកល្បងម្ដងទៀត។', 'Popup blocked. Allow popups and try again.')
+          : t('មិនអាចផ្ទៀងផ្ទាត់ Gmail បានទេ។', 'Could not verify Gmail.'),
+      );
+    } finally {
+      setIsAuthBusy(false);
     }
   };
 
@@ -1512,7 +1706,7 @@ export default function App() {
     user && user.emailVerified && (user.email || '').trim().toLowerCase() === OWNER_EMAIL,
   );
 
-  if (!authReady) {
+  if (!authReady || (isOwnerAuthenticated && !prefsLoadedFromCloud && !lockCreds && !isPasswordUnlocked)) {
     return (
       <>
         <div className="min-h-screen flex items-center justify-center bg-slate-950 text-white p-6">
@@ -1523,7 +1717,7 @@ export default function App() {
             <div className="space-y-1">
               <h1 className="text-lg font-extrabold tracking-tight">XAUUSD Pro Journal</h1>
               <p className="text-xs text-slate-400">
-                {t('កំពុងផ្ទៀងផ្ទាត់សិទ្ធិម្ចាស់កម្មវិធី...', 'Verifying owner access...')}
+                {t('កំពុងផ្ទៀងផ្ទាត់សិទ្ធិ និងសោសុវត្ថិភាព...', 'Verifying owner & security lock...')}
               </p>
             </div>
           </div>
@@ -1533,15 +1727,18 @@ export default function App() {
     );
   }
 
-  if (!isOwnerAuthenticated) {
+  const needsPasswordSetup = isOwnerAuthenticated && (forceResetPassword || (!lockCreds && prefsLoadedFromCloud && !isPasswordUnlocked));
+  const needsPasswordUnlock = isOwnerAuthenticated && Boolean(lockCreds) && !isPasswordUnlocked && !forceResetPassword;
+
+  if (!isOwnerAuthenticated || needsPasswordSetup || needsPasswordUnlock) {
     return (
       <>
         <div className="min-h-screen flex items-center justify-center bg-gradient-to-br from-slate-950 via-slate-900 to-indigo-950 text-white p-4">
-          <div className="max-w-md w-full rounded-3xl border border-slate-800 bg-slate-900/95 backdrop-blur-md p-6 sm:p-8 shadow-2xl space-y-6">
+          <div className="max-w-md w-full rounded-3xl border border-slate-800 bg-slate-900/95 backdrop-blur-md p-6 sm:p-8 shadow-2xl space-y-5">
             <div className="flex items-center justify-between">
               <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-xl border border-amber-400/40 bg-amber-500/15 text-amber-300 text-xs font-bold">
                 <Lock className="w-3.5 h-3.5" />
-                {t('កម្មវិធីផ្ទាល់ខ្លួន', 'Private Access')}
+                {t('ការពារ ២ ជាន់ (Gmail + Password)', '2-Layer Security')}
               </span>
               <div className="inline-flex items-center gap-1 p-1 rounded-xl border border-slate-700 bg-slate-800/80 text-xs">
                 <button
@@ -1565,46 +1762,181 @@ export default function App() {
               </div>
             </div>
 
-            <div className="text-center space-y-3">
-              <div className="w-16 h-16 mx-auto rounded-2xl bg-gradient-to-br from-amber-500 via-orange-500 to-rose-500 text-white flex items-center justify-center shadow-lg shadow-amber-500/20">
-                <Lock className="w-8 h-8" />
+            {/* 2-Step Visual Indicator */}
+            <div className="grid grid-cols-2 gap-2 text-[11px] font-semibold">
+              <div
+                className={`flex items-center gap-1.5 px-3 py-2 rounded-xl border ${
+                  isOwnerAuthenticated
+                    ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-300'
+                    : 'border-amber-400/50 bg-amber-500/15 text-amber-200'
+                }`}
+              >
+                {isOwnerAuthenticated ? (
+                  <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                ) : (
+                  <LogIn className="w-3.5 h-3.5 shrink-0" />
+                )}
+                <span>{t('១. ផ្ទៀងផ្ទាត់ Gmail', '1. Verify Gmail')}</span>
+              </div>
+              <div
+                className={`flex items-center gap-1.5 px-3 py-2 rounded-xl border ${
+                  isOwnerAuthenticated
+                    ? 'border-amber-400/50 bg-amber-500/15 text-amber-200'
+                    : 'border-slate-700 bg-slate-800/60 text-slate-400'
+                }`}
+              >
+                <KeyRound className="w-3.5 h-3.5 shrink-0" />
+                <span>{t('២. ពាក្យសម្ងាត់ (Password)', '2. App Password')}</span>
+              </div>
+            </div>
+
+            <div className="text-center space-y-2">
+              <div className="w-14 h-14 mx-auto rounded-2xl bg-gradient-to-br from-amber-500 via-orange-500 to-rose-500 text-white flex items-center justify-center shadow-lg shadow-amber-500/20">
+                {isOwnerAuthenticated ? <KeyRound className="w-7 h-7" /> : <Lock className="w-7 h-7" />}
               </div>
               <h1 className="text-xl font-extrabold tracking-tight text-white">
                 XAUUSD Pro Journal
               </h1>
               <p className="text-xs sm:text-sm text-slate-300 leading-relaxed">
-                {t(
-                  'ទិន្នន័យជួញដូរទាំងអស់ត្រូវបានការពារ និងចាក់សោ។ អនុញ្ញាតឱ្យចូលមើល និងកត់ត្រាបានតែម្ចាស់គណនីប៉ុណ្ណោះ។',
-                  'This trading journal is locked for privacy. Only the authorized owner account can unlock and view it.',
-                )}
+                {!isOwnerAuthenticated
+                  ? t(
+                      'ជំហានទី ១៖ សូមផ្ទៀងផ្ទាត់គណនី Gmail ម្ចាស់កម្មវិធីដើម្បីចូលប្រើ និង Auto-Sync។',
+                      'Step 1: Verify your owner Gmail account to unlock and auto-sync.',
+                    )
+                  : needsPasswordSetup
+                    ? t(
+                        'ជំហានទី ២៖ បង្កើតពាក្យសម្ងាត់ផ្ទាល់ខ្លួន (Password) ដើម្បីការពារបន្ថែមទាំងលើកុំព្យូទ័រ និងទូរស័ព្ទ។',
+                        'Step 2: Create a personal App Password for 2-layer protection on PC & Phone.',
+                      )
+                    : t(
+                        'Gmail បានផ្ទៀងផ្ទាត់រួចរាល់! សូមបញ្ចូលពាក្យសម្ងាត់ (Password) ដើម្បីដោះសោ។',
+                        'Gmail verified! Enter your App Password to unlock.',
+                      )}
               </p>
             </div>
 
-            {authError && (
+            {(authError || passwordError) && (
               <div className="p-3.5 rounded-2xl bg-rose-500/15 border border-rose-400/40 text-xs text-rose-200 flex items-start gap-2.5 leading-relaxed">
                 <AlertTriangle className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" />
-                <span>{authError}</span>
+                <span>{passwordError || authError}</span>
               </div>
             )}
 
-            <button
-              type="button"
-              onClick={handleGoogleSignIn}
-              disabled={isAuthBusy}
-              className="w-full inline-flex items-center justify-center gap-2 px-5 py-3.5 rounded-2xl bg-gradient-to-r from-amber-500 via-orange-500 to-rose-500 text-white font-bold text-sm shadow-lg shadow-amber-500/20 hover:opacity-95 transition-opacity cursor-pointer disabled:opacity-60"
-            >
-              <LogIn className="w-4 h-4" />
-              {isAuthBusy
-                ? t('កំពុងផ្ទៀងផ្ទាត់ Gmail...', 'Verifying Gmail...')
-                : t('ដោះសោដោយ Gmail ម្ចាស់កម្មវិធី', 'Unlock with Owner Gmail')}
-            </button>
-
-            <div className="text-center text-[11px] text-slate-400">
-              {t(
-                'ក្រោយពេលដោះសោ ទិន្នន័យនឹង Auto-Sync ដោយស្វ័យប្រវត្តិរវាងកុំព្យូទ័រ និងទូរស័ព្ទ។',
-                'Once unlocked, your journal auto-syncs across PC & Phone.',
-              )}
-            </div>
+            {!isOwnerAuthenticated ? (
+              <button
+                type="button"
+                onClick={handleGoogleSignIn}
+                disabled={isAuthBusy}
+                className="w-full inline-flex items-center justify-center gap-2 px-5 py-3.5 rounded-2xl bg-gradient-to-r from-amber-500 via-orange-500 to-rose-500 text-white font-bold text-sm shadow-lg shadow-amber-500/20 hover:opacity-95 transition-opacity cursor-pointer disabled:opacity-60"
+              >
+                <LogIn className="w-4 h-4" />
+                {isAuthBusy
+                  ? t('កំពុងផ្ទៀងផ្ទាត់ Gmail...', 'Verifying Gmail...')
+                  : t('ផ្ទៀងផ្ទាត់ Gmail ម្ចាស់កម្មវិធី', 'Verify Owner Gmail')}
+              </button>
+            ) : needsPasswordSetup ? (
+              <form onSubmit={(e) => void handleCreatePasswordOnLockScreen(e)} className="space-y-3">
+                <div className="relative">
+                  <input
+                    type={showPassword ? 'text' : 'password'}
+                    value={passwordInput}
+                    onChange={(e) => setPasswordInput(e.target.value)}
+                    autoFocus
+                    placeholder={t('បង្កើតពាក្យសម្ងាត់ (យ៉ាងតិច 4 ខ្ទង់/តួ)', 'Create password (min 4 chars)')}
+                    className="w-full px-4 py-3 pr-11 rounded-2xl border border-slate-700 bg-slate-800/80 text-sm text-white placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-amber-500/50"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowPassword((prev) => !prev)}
+                    aria-label={t('បង្ហាញ/លាក់ពាក្យសម្ងាត់', 'Toggle password visibility')}
+                    className="absolute right-3.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-white cursor-pointer"
+                  >
+                    {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                  </button>
+                </div>
+                <input
+                  type={showPassword ? 'text' : 'password'}
+                  value={confirmPasswordInput}
+                  onChange={(e) => setConfirmPasswordInput(e.target.value)}
+                  placeholder={t('បញ្ជាក់ពាក្យសម្ងាត់ម្ដងទៀត', 'Confirm password')}
+                  className="w-full px-4 py-3 rounded-2xl border border-slate-700 bg-slate-800/80 text-sm text-white placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-amber-500/50"
+                />
+                <button
+                  type="submit"
+                  disabled={isPasswordBusy}
+                  className="w-full inline-flex items-center justify-center gap-2 px-5 py-3.5 rounded-2xl bg-gradient-to-r from-amber-500 via-orange-500 to-rose-500 text-white font-bold text-sm shadow-lg shadow-amber-500/20 hover:opacity-95 transition-opacity cursor-pointer disabled:opacity-60"
+                >
+                  <KeyRound className="w-4 h-4" />
+                  {t('រក្សាទុក Password និងចូលកម្មវិធី', 'Save Password & Enter')}
+                </button>
+                <div className="flex items-center justify-between pt-1 text-xs">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSessionUnlocked(true);
+                      setIsPasswordUnlocked(true);
+                      setForceResetPassword(false);
+                    }}
+                    className="text-slate-400 hover:text-slate-200 underline cursor-pointer"
+                  >
+                    {t('ចូលប្រើដោយ Gmail សិន', 'Skip for now (Gmail only)')}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleGoogleSignOut}
+                    className="text-slate-400 hover:text-rose-300 cursor-pointer"
+                  >
+                    {t('ចាកចេញ Gmail', 'Sign Out')}
+                  </button>
+                </div>
+              </form>
+            ) : (
+              <form onSubmit={(e) => void handleUnlockWithPassword(e)} className="space-y-3">
+                <div className="relative">
+                  <input
+                    type={showPassword ? 'text' : 'password'}
+                    value={passwordInput}
+                    onChange={(e) => setPasswordInput(e.target.value)}
+                    autoFocus
+                    placeholder={t('បញ្ចូលពាក្យសម្ងាត់ (Password)', 'Enter your App Password')}
+                    className="w-full px-4 py-3 pr-11 rounded-2xl border border-slate-700 bg-slate-800/80 text-sm text-white placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-amber-500/50"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowPassword((prev) => !prev)}
+                    aria-label={t('បង្ហាញ/លាក់ពាក្យសម្ងាត់', 'Toggle password visibility')}
+                    className="absolute right-3.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-white cursor-pointer"
+                  >
+                    {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                  </button>
+                </div>
+                <button
+                  type="submit"
+                  disabled={isPasswordBusy}
+                  className="w-full inline-flex items-center justify-center gap-2 px-5 py-3.5 rounded-2xl bg-gradient-to-r from-amber-500 via-orange-500 to-rose-500 text-white font-bold text-sm shadow-lg shadow-amber-500/20 hover:opacity-95 transition-opacity cursor-pointer disabled:opacity-60"
+                >
+                  <Lock className="w-4 h-4" />
+                  {t('ដោះសោចូលកម្មវិធី', 'Unlock with Password')}
+                </button>
+                <div className="flex flex-wrap items-center justify-between gap-2 pt-1 text-xs">
+                  <button
+                    type="button"
+                    disabled={isAuthBusy}
+                    onClick={() => void handleResetPasswordViaGmail()}
+                    className="text-amber-300 hover:text-amber-200 underline cursor-pointer disabled:opacity-60"
+                  >
+                    {t('ភ្លេច Password? ផ្ទៀងផ្ទាត់ Gmail កំណត់ថ្មី', 'Forgot password? Re-verify Gmail')}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleGoogleSignOut}
+                    className="text-slate-400 hover:text-rose-300 cursor-pointer"
+                  >
+                    {t('ចាកចេញ Gmail', 'Sign Out')}
+                  </button>
+                </div>
+              </form>
+            )}
           </div>
         </div>
         <OfflineIndicator />
@@ -1848,6 +2180,21 @@ export default function App() {
                     <span className="text-slate-700 font-medium hidden xl:inline">
                       {user.email || user.displayName}
                     </span>
+                    <button
+                      type="button"
+                      onClick={() => (lockCreds ? handleLockAppNow() : setIsCloudSyncModalOpen(true))}
+                      title={
+                        lockCreds
+                          ? t('ចាក់សោអេក្រង់ភ្លាមៗ (Password)', 'Lock Screen Now')
+                          : t('កំណត់ពាក្យសម្ងាត់ការពារ ២ ជាន់', 'Set App Password')
+                      }
+                      className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-amber-300 bg-amber-50 hover:bg-amber-100 text-amber-800 font-semibold cursor-pointer"
+                    >
+                      <Lock className="w-3.5 h-3.5" />
+                      <span className="hidden sm:inline">
+                        {lockCreds ? t('ចាក់សោ', 'Lock') : t('ដាក់ Password', 'Set Password')}
+                      </span>
+                    </button>
                     <button
                       type="button"
                       onClick={handleGoogleSignOut}
@@ -2183,12 +2530,16 @@ export default function App() {
         entries={entries}
         prefs={prefs}
         maxTradesPerDay={maxTradesPerDay}
+        hasAppPassword={Boolean(lockCreds)}
         onClose={() => setIsCloudSyncModalOpen(false)}
         onClearIncomingSync={() => setIncomingSyncPayload(null)}
         onGoogleSignIn={handleGoogleSignIn}
         onGoogleSignOut={handleGoogleSignOut}
         onSyncNow={handleManualSyncNow}
         onRestoreBackup={handleRestoreBackup}
+        onSetAppPassword={handleSetAppPassword}
+        onRemoveAppPassword={handleRemoveAppPassword}
+        onLockAppNow={handleLockAppNow}
       />
 
       <OfflineIndicator />

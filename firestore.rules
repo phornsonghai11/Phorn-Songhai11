@@ -48,7 +48,10 @@ service cloud.firestore {
 
     function isValidPreferences(data, userId) {
       return data.keys().hasAll(['ownerId', 'currencyMode', 'khrRate', 'activeAccountId', 'updatedAt'])
-        && data.keys().hasOnly(['ownerId', 'currencyMode', 'khrRate', 'activeAccountId', 'updatedAt'])
+        && data.keys().hasOnly([
+          'ownerId', 'currencyMode', 'khrRate', 'activeAccountId',
+          'lockPasswordHash', 'lockPasswordSalt', 'updatedAt'
+        ])
         && data.ownerId is string
         && data.ownerId == userId
         && data.ownerId == request.auth.uid
@@ -60,6 +63,8 @@ service cloud.firestore {
         && data.khrRate <= 100000
         && data.activeAccountId is string
         && isValidId(data.activeAccountId)
+        && (!('lockPasswordHash' in data) || (data.lockPasswordHash is string && data.lockPasswordHash.size() <= 128))
+        && (!('lockPasswordSalt' in data) || (data.lockPasswordSalt is string && data.lockPasswordSalt.size() <= 64))
         && data.updatedAt is timestamp;
     }
 
@@ -198,7 +203,10 @@ service cloud.firestore {
           && isValidPreferences(incoming(), userId)
           && incoming().ownerId == existing().ownerId
           && incoming().updatedAt == request.time
-          && incoming().diff(existing()).affectedKeys().hasOnly(['currencyMode', 'khrRate', 'activeAccountId', 'updatedAt']);
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'currencyMode', 'khrRate', 'activeAccountId',
+            'lockPasswordHash', 'lockPasswordSalt', 'updatedAt'
+          ]);
         allow delete: if isValidId(userId) && isValidId(prefId) && isOwner(userId);
       }
 
