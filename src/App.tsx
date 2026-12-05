@@ -22,14 +22,15 @@ import {
   Clock,
   Cloud,
   Download,
-  HardDrive,
   Languages,
   LogIn,
   LogOut,
   Plus,
   Printer,
+  QrCode,
   RefreshCw,
   RotateCcw,
+  Smartphone,
   Trash,
 } from 'lucide-react';
 import { AccountModal } from './components/AccountModal';
@@ -309,6 +310,7 @@ export default function App() {
   const [authReady, setAuthReady] = useState(false);
   const [isAuthBusy, setIsAuthBusy] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
+  const [authErrorCode, setAuthErrorCode] = useState<string | null>(null);
   const [cloudSynced, setCloudSynced] = useState(false);
   const [isManualSyncing, setIsManualSyncing] = useState(false);
   const [lastSyncedAt, setLastSyncedAt] = useState<Date | null>(null);
@@ -1372,17 +1374,34 @@ export default function App() {
 
   const handleGoogleSignIn = async () => {
     setAuthError(null);
+    setAuthErrorCode(null);
     setSyncNotice(null);
     setIsAuthBusy(true);
     try {
       await signInWithPopup(auth, googleProvider);
     } catch (err) {
-      const code = (err as { code?: string })?.code;
-      if (code === 'auth/popup-blocked') {
+      const code = (err as { code?: string })?.code || null;
+      setAuthErrorCode(code);
+      if (code === 'auth/unauthorized-domain') {
+        const host = typeof window !== 'undefined' ? window.location.hostname : '';
         setAuthError(
           t(
-            'Browser បានបិទផ្ទាំង Popup សូមអនុញ្ញាត Popup រួចចុចភ្ជាប់គណនី Google ម្តងទៀត។',
-            'Popup was blocked by browser. Please allow popups and try Google Sign-In again.',
+            `Domain (${host}) មិនទាន់បានអនុញ្ញាតក្នុង Firebase នៅឡើយទេ។ សូមបន្ថែម Domain នេះទៅក្នុង Firebase Authorized domains (តាមជំហានខាងក្រោម) ឬប្រើ QR ផ្ទេរទិន្នន័យភ្លាមៗ!`,
+            `Domain (${host}) is not authorized in Firebase yet. Add it to Firebase Authorized domains below, or use the instant QR transfer.`,
+          ),
+        );
+      } else if (code === 'auth/popup-blocked') {
+        setAuthError(
+          t(
+            'Browser បានបិទផ្ទាំង Popup សូមអនុញ្ញាត Popup (ឬបើកក្នុង Chrome/Safari) រួចចុចភ្ជាប់ Gmail ម្ដងទៀត។',
+            'Popup was blocked by browser. Please allow popups and try Gmail Sign-In again.',
+          ),
+        );
+      } else if (code === 'auth/popup-closed-by-user') {
+        setAuthError(
+          t(
+            'អ្នកបានបិទផ្ទាំងជ្រើសរើស Gmail មុនពេលភ្ជាប់រួចរាល់។ សូមចុចម្ដងទៀតដើម្បីភ្ជាប់ Auto-Sync។',
+            'Sign-in popup was closed before completing. Please try again.',
           ),
         );
       } else {
@@ -1390,6 +1409,7 @@ export default function App() {
           err instanceof Error ? err.message : 'មិនអាចភ្ជាប់គណនី Google បានទេ សូមសាកល្បងម្តងទៀត។',
         );
       }
+      setIsCloudSyncModalOpen(true);
     } finally {
       setIsAuthBusy(false);
     }
@@ -1665,11 +1685,20 @@ export default function App() {
                     <button
                       type="button"
                       onClick={() => setIsCloudSyncModalOpen(true)}
-                      title={t('បើកមជ្ឈមណ្ឌល Gmail Sync & Backup', 'Open Gmail Sync & Backup')}
+                      title={t('ស្កេន QR ភ្ជាប់ទូរស័ព្ទ & មើល Auto-Sync', 'Phone QR & Auto-Sync Status')}
                       className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-emerald-50 text-emerald-700 border border-emerald-200 hover:bg-emerald-100 font-semibold cursor-pointer transition-colors"
                     >
                       <Cloud className="w-3.5 h-3.5" />
-                      {cloudSynced ? t('Gmail Sync រួចរាល់', 'Gmail Synced') : t('កំពុង Sync...', 'Syncing...')}
+                      {cloudSynced ? t('Auto-Sync សកម្ម', 'Auto-Synced') : t('កំពុង Sync...', 'Syncing...')}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setIsCloudSyncModalOpen(true)}
+                      title={t('បង្ហាញ QR Code ភ្ជាប់ទូរស័ព្ទ', 'Show Phone Connect QR Code')}
+                      className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-teal-50 border border-teal-200 hover:bg-teal-100 text-teal-700 font-semibold cursor-pointer"
+                    >
+                      <QrCode className="w-3.5 h-3.5" />
+                      <span className="hidden sm:inline">{t('QR ទូរស័ព្ទ', 'Phone QR')}</span>
                     </button>
                     <button
                       type="button"
@@ -1700,8 +1729,8 @@ export default function App() {
                       onClick={() => setIsCloudSyncModalOpen(true)}
                       className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-gradient-to-r from-teal-600 to-emerald-600 text-white hover:opacity-95 text-xs font-semibold shadow-xs transition-opacity whitespace-nowrap shrink-0 cursor-pointer"
                     >
-                      <HardDrive className="w-3.5 h-3.5" />
-                      {t('Sync ឥតគិតថ្លៃ / Backup', 'Free Sync / Backup')}
+                      <Smartphone className="w-3.5 h-3.5" />
+                      {t('ភ្ជាប់ទូរស័ព្ទ / Sync', 'Connect Phone / Sync')}
                     </button>
                     <button
                       type="button"
@@ -2013,6 +2042,7 @@ export default function App() {
         lastSyncedAt={lastSyncedAt}
         syncNotice={syncNotice}
         authError={authError}
+        authErrorCode={authErrorCode}
         incomingSyncPayload={incomingSyncPayload}
         accounts={accounts}
         entries={entries}

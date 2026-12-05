@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { User } from 'firebase/auth';
+import QRCode from 'qrcode';
 import {
   AlertTriangle,
   Check,
@@ -9,10 +10,12 @@ import {
   CloudOff,
   Copy,
   Download,
+  ExternalLink,
   HardDrive,
   Link2,
   LogIn,
   LogOut,
+  QrCode,
   RefreshCw,
   ShieldCheck,
   Smartphone,
@@ -35,6 +38,9 @@ import {
 
 export type { JournalBackupPayload };
 
+const FIREBASE_AUTH_DOMAINS_URL =
+  'https://console.firebase.google.com/project/striped-bastion-515806-e2/authentication/settings';
+
 interface CloudSyncModalProps {
   isOpen: boolean;
   user: User | null;
@@ -45,6 +51,7 @@ interface CloudSyncModalProps {
   lastSyncedAt: Date | null;
   syncNotice: string | null;
   authError: string | null;
+  authErrorCode?: string | null;
   incomingSyncPayload: JournalBackupPayload | null;
   accounts: TradingAccount[];
   entries: TradingEntry[];
@@ -72,6 +79,7 @@ export const CloudSyncModal: React.FC<CloudSyncModalProps> = ({
   lastSyncedAt,
   syncNotice,
   authError,
+  authErrorCode,
   incomingSyncPayload,
   accounts,
   entries,
@@ -92,8 +100,20 @@ export const CloudSyncModal: React.FC<CloudSyncModalProps> = ({
   const [isRestoring, setIsRestoring] = useState(false);
 
   const [pasteCode, setPasteCode] = useState('');
-  const [copiedType, setCopiedType] = useState<'CODE' | 'LINK' | null>(null);
+  const [copiedType, setCopiedType] = useState<'CODE' | 'LINK' | 'DOMAIN' | 'APP_URL' | null>(null);
   const [isEncoding, setIsEncoding] = useState(false);
+
+  const [phoneQrMode, setPhoneQrMode] = useState<'AUTO_GMAIL' | 'INSTANT_QR'>('AUTO_GMAIL');
+  const [appQrDataUrl, setAppQrDataUrl] = useState<string | null>(null);
+  const [dataQrDataUrl, setDataQrDataUrl] = useState<string | null>(null);
+  const [dataQrTooLarge, setDataQrTooLarge] = useState(false);
+
+  const currentOriginUrl =
+    typeof window !== 'undefined'
+      ? `${window.location.origin}${window.location.pathname}`
+      : 'https://phorn-songhai11-1.onrender.com/';
+  const currentHostname =
+    typeof window !== 'undefined' ? window.location.hostname : 'phorn-songhai11-1.onrender.com';
 
   useEffect(() => {
     if (incomingSyncPayload) {
@@ -102,6 +122,67 @@ export const CloudSyncModal: React.FC<CloudSyncModalProps> = ({
       setBackupSuccess(null);
     }
   }, [incomingSyncPayload]);
+
+  // Generate QR codes when modal opens or mode/data changes
+  useEffect(() => {
+    if (!isOpen) return;
+    let cancelled = false;
+
+    void QRCode.toDataURL(currentOriginUrl, {
+      width: 192,
+      margin: 1,
+      errorCorrectionLevel: 'M',
+      color: { dark: '#0f172a', light: '#ffffff' },
+    })
+      .then((url) => {
+        if (!cancelled) setAppQrDataUrl(url);
+      })
+      .catch(() => {
+        if (!cancelled) setAppQrDataUrl(null);
+      });
+
+    if (phoneQrMode === 'INSTANT_QR') {
+      const payload: JournalBackupPayload = {
+        version: 1,
+        exportedAt: new Date().toISOString(),
+        accounts,
+        entries,
+        prefs,
+        maxTradesPerDay,
+      };
+      void encodeSyncCode(payload)
+        .then(async (code) => {
+          const syncUrl = `${currentOriginUrl}#sync=${encodeURIComponent(code)}`;
+          if (syncUrl.length > 1400) {
+            if (!cancelled) {
+              setDataQrDataUrl(null);
+              setDataQrTooLarge(true);
+            }
+            return;
+          }
+          const qrUrl = await QRCode.toDataURL(syncUrl, {
+            width: 210,
+            margin: 1,
+            errorCorrectionLevel: 'L',
+            color: { dark: '#0f172a', light: '#ffffff' },
+          });
+          if (!cancelled) {
+            setDataQrTooLarge(false);
+            setDataQrDataUrl(qrUrl);
+          }
+        })
+        .catch(() => {
+          if (!cancelled) {
+            setDataQrDataUrl(null);
+            setDataQrTooLarge(true);
+          }
+        });
+    }
+
+    return () => {
+      cancelled = true;
+    };
+  }, [isOpen, phoneQrMode, currentOriginUrl, accounts, entries, prefs, maxTradesPerDay]);
 
   if (!isOpen) return null;
 
@@ -113,6 +194,21 @@ export const CloudSyncModal: React.FC<CloudSyncModalProps> = ({
     prefs,
     maxTradesPerDay,
   });
+
+  const handleCopyText = async (
+    value: string,
+    kind: 'DOMAIN' | 'APP_URL',
+    successMessage: string,
+  ) => {
+    try {
+      await navigator.clipboard.writeText(value);
+      setCopiedType(kind);
+      setBackupSuccess(successMessage);
+      window.setTimeout(() => setCopiedType(null), 2500);
+    } catch {
+      setBackupError(t('មិនអាចចម្លងបានទេ សូមចម្លងដោយដៃ។', 'Could not copy automatically.'));
+    }
+  };
 
   const handleCopySyncLinkOrCode = async (kind: 'CODE' | 'LINK') => {
     setBackupError(null);
@@ -240,6 +336,8 @@ export const CloudSyncModal: React.FC<CloudSyncModalProps> = ({
     }
   };
 
+  const isUnauthorizedDomain = authErrorCode === 'auth/unauthorized-domain';
+
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 backdrop-blur-xs p-4">
       <div className="bg-white rounded-2xl border border-slate-200 shadow-xl w-full max-w-xl max-h-[92vh] overflow-y-auto">
@@ -251,12 +349,12 @@ export const CloudSyncModal: React.FC<CloudSyncModalProps> = ({
             </div>
             <div>
               <h2 className="text-base font-bold text-slate-900">
-                {t('Sync ទិន្នន័យ & Backup ឥតគិតថ្លៃ ១០០%', '100% Free Sync & Data Backup')}
+                {t('ភ្ជាប់ទូរស័ព្ទស្វ័យប្រវត្តិ & Sync ឥតគិតថ្លៃ', 'Auto-Connect Phone & Free Sync')}
               </h2>
               <p className="text-xs text-slate-500">
                 {t(
-                  'Sync ឆ្លងឧបករណ៍ដោយមិនបាច់បង់ប្រាក់ + រក្សាទុកស្វ័យប្រវត្តិ ២ ជាន់ក្នុងម៉ាស៊ីន',
-                  'Sync across devices free with zero billing + dual local protection',
+                  'ស្កេន QR ភ្ជាប់ទូរស័ព្ទ · Sync Real-Time តាម Gmail · រក្សាទុក ២ ជាន់ក្នុងម៉ាស៊ីន',
+                  'Scan QR to connect phone · Gmail real-time sync · Dual local vault',
                 )}
               </p>
             </div>
@@ -272,12 +370,14 @@ export const CloudSyncModal: React.FC<CloudSyncModalProps> = ({
         </div>
 
         <div className="p-6 space-y-5">
-          {/* Dual Local Vault Notice + Quick Stats */}
+          {/* Quick Stats */}
           <div className="grid grid-cols-3 gap-2.5 text-xs">
             <div className="bg-teal-50/70 rounded-xl border border-teal-200/80 px-3 py-2.5">
-              <div className="text-teal-700 font-medium">{t('ការការពារក្នុងម៉ាស៊ីន', 'Local Vault')}</div>
+              <div className="text-teal-700 font-medium">{t('ស្ថានភាពទូរស័ព្ទ', 'Phone Sync')}</div>
               <div className="text-xs font-bold text-teal-900 mt-1">
-                {t('រក្សាទុក ២ ជាន់ (Auto)', 'Dual Auto-Saved')}
+                {user
+                  ? t('Auto-Sync សកម្ម', 'Real-Time Active')
+                  : t('ក្នុងម៉ាស៊ីន (2x Vault)', 'Local Vault Ready')}
               </div>
             </div>
             <div className="bg-slate-50 rounded-xl border border-slate-200 px-3 py-2.5">
@@ -290,7 +390,7 @@ export const CloudSyncModal: React.FC<CloudSyncModalProps> = ({
             </div>
           </div>
 
-          {/* Pending Confirm Banner (from Sync Link / Code / JSON File) */}
+          {/* Pending Confirm Banner (from Sync Link / QR / JSON File) */}
           {pendingBackup && (
             <div className="p-4 rounded-2xl bg-indigo-50 border-2 border-indigo-300 space-y-3">
               <div className="flex items-start gap-2.5">
@@ -304,7 +404,7 @@ export const CloudSyncModal: React.FC<CloudSyncModalProps> = ({
                   </div>
                   <p className="text-xs text-indigo-800 mt-0.5">
                     {t(
-                      'ជ្រើសរើស «បញ្ចូលបន្ថែម (Merge)» ដើម្បីរក្សាទុកទិន្នន័យចាស់ទាំងអស់ និងបន្ថែមទិន្នន័យថ្មី។',
+                      'ជ្រើសរើស «បញ្ចូលបន្ថែម (Merge)» ដើម្បីទទួលទិន្នន័យចូលទូរស័ព្ទភ្លាមៗដោយរក្សាទិន្នន័យចាស់ទាំងអស់។',
                       'Choose "Merge" to keep your current records and add missing ones safely.',
                     )}
                   </p>
@@ -356,133 +456,8 @@ export const CloudSyncModal: React.FC<CloudSyncModalProps> = ({
             </div>
           )}
 
-          {/* 1. 100% Free Cross-Device Sync Link & Code (Zero Cloud Billing) */}
-          <div className="rounded-2xl border border-teal-200 bg-gradient-to-br from-teal-50/60 to-emerald-50/40 p-4 space-y-3.5">
-            <div className="flex items-start justify-between gap-2">
-              <div className="flex items-start gap-3">
-                <div className="w-9 h-9 rounded-xl bg-teal-600 text-white flex items-center justify-center shrink-0">
-                  <Smartphone className="w-4 h-4" />
-                </div>
-                <div>
-                  <h3 className="text-sm font-bold text-slate-900">
-                    {t(
-                      '១. Sync ឆ្លងទូរស័ព្ទ ↔ កុំព្យូទ័រ (ឥតគិតថ្លៃ ១០០%)',
-                      '1. Free Cross-Device Sync Link & Code',
-                    )}
-                  </h3>
-                  <p className="text-xs text-slate-600 mt-0.5 leading-relaxed">
-                    {t(
-                      'មិនបាច់បង់ប្រាក់ ឬភ្ជាប់កាតធនាគារទេ! ចម្លង Sync Link ផ្ញើទៅ Telegram Saved Messages របស់អ្នក រួចបើកលើឧបករណ៍ផ្សេងដើម្បី Sync ភ្លាមៗ។',
-                      'No billing or sign-up needed! Copy your Sync Link to Telegram/Messenger and open it on your phone or another PC.',
-                    )}
-                  </p>
-                </div>
-              </div>
-              <span className="text-[11px] font-bold px-2 py-0.5 rounded-lg bg-teal-100 text-teal-800 whitespace-nowrap shrink-0">
-                {t('ឥតគិតថ្លៃ', 'Free')}
-              </span>
-            </div>
-
-            <div className="flex flex-wrap items-center gap-2">
-              <button
-                type="button"
-                disabled={isEncoding}
-                onClick={() => void handleCopySyncLinkOrCode('LINK')}
-                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-teal-600 text-white hover:bg-teal-700 text-xs font-bold cursor-pointer disabled:opacity-60"
-              >
-                {copiedType === 'LINK' ? <Check className="w-3.5 h-3.5" /> : <Link2 className="w-3.5 h-3.5" />}
-                {copiedType === 'LINK'
-                  ? t('បានចម្លង Link!', 'Link Copied!')
-                  : t('ចម្លង Sync Link (ផ្ញើតាម Telegram)', 'Copy Sync Link')}
-              </button>
-
-              <button
-                type="button"
-                disabled={isEncoding}
-                onClick={() => void handleCopySyncLinkOrCode('CODE')}
-                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-white border border-teal-300 text-teal-800 hover:bg-teal-50 text-xs font-semibold cursor-pointer disabled:opacity-60"
-              >
-                {copiedType === 'CODE' ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
-                {copiedType === 'CODE'
-                  ? t('បានចម្លង Code!', 'Code Copied!')
-                  : t('ចម្លង Sync Code', 'Copy Sync Code')}
-              </button>
-            </div>
-
-            {/* Paste Sync Code/Link */}
-            <div className="pt-2 border-t border-teal-200/70 space-y-2">
-              <label className="block text-xs font-semibold text-slate-700">
-                {t('ទទួលទិន្នន័យពីឧបករណ៍ផ្សេង (Paste Sync Code ឬ Link នៅទីនេះ):', 'Receive from another device (Paste Sync Code or Link):')}
-              </label>
-              <div className="flex gap-2">
-                <input
-                  type="text"
-                  value={pasteCode}
-                  onChange={(e) => setPasteCode(e.target.value)}
-                  placeholder="XAUUSD_GZ1:... ឬ https://...#sync=..."
-                  className="flex-1 px-3 py-2 rounded-xl border border-teal-200 bg-white text-xs font-mono text-slate-800 focus:outline-none focus:ring-2 focus:ring-teal-500/30"
-                />
-                <button
-                  type="button"
-                  onClick={() => void handleDecodePastedCode()}
-                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-slate-900 text-white hover:bg-slate-800 text-xs font-semibold whitespace-nowrap shrink-0 cursor-pointer"
-                >
-                  <ClipboardPaste className="w-3.5 h-3.5" />
-                  {t('ទាញយក', 'Load')}
-                </button>
-              </div>
-            </div>
-          </div>
-
-          {/* 2. File Backup & Restore (.json) */}
-          <div className="rounded-2xl border border-slate-200 p-4 space-y-3 bg-slate-50/60">
-            <div className="flex items-start gap-3">
-              <div className="w-9 h-9 rounded-xl bg-indigo-50 text-indigo-600 flex items-center justify-center shrink-0">
-                <HardDrive className="w-4 h-4" />
-              </div>
-              <div>
-                <h3 className="text-sm font-bold text-slate-900">
-                  {t('២. ឯកសារ Backup ផ្ទាល់ខ្លួន (.json)', '2. Personal Backup File (.json)')}
-                </h3>
-                <p className="text-xs text-slate-500 mt-0.5">
-                  {t(
-                    'ទាញយកទុកក្នុងទូរស័ព្ទ, កុំព្យូទ័រ ឬ Google Drive ផ្ទាល់ខ្លួន (ឥតគិតថ្លៃ) ហើយស្តារមកវិញបានគ្រប់ពេល។',
-                    'Save directly to your phone, PC, or personal Google Drive and restore anytime.',
-                  )}
-                </p>
-              </div>
-            </div>
-
-            <div className="flex flex-wrap items-center gap-2.5">
-              <button
-                type="button"
-                onClick={handleDownloadJsonBackup}
-                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-indigo-600 text-white hover:bg-indigo-700 text-xs font-semibold cursor-pointer"
-              >
-                <Download className="w-3.5 h-3.5" />
-                {t('ទាញយក Backup (.json)', 'Download Backup (.json)')}
-              </button>
-
-              <button
-                type="button"
-                onClick={() => fileInputRef.current?.click()}
-                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-slate-300 bg-white hover:bg-slate-50 text-slate-700 text-xs font-semibold cursor-pointer"
-              >
-                <Upload className="w-3.5 h-3.5" />
-                {t('ស្តារពីឯកសារ (.json)', 'Restore from File (.json)')}
-              </button>
-              <input
-                ref={fileInputRef}
-                type="file"
-                accept=".json,application/json"
-                onChange={handleFileChange}
-                className="hidden"
-              />
-            </div>
-          </div>
-
-          {/* 3. Free Gmail Auto-Sync */}
-          <div className="rounded-2xl border border-indigo-200 p-4 space-y-3 bg-indigo-50/30">
+          {/* 1. Gmail Real-Time Auto-Sync (PC <-> Phone automatically) */}
+          <div className="rounded-2xl border border-indigo-200 p-4 space-y-3 bg-indigo-50/40">
             <div className="flex flex-wrap items-start justify-between gap-3">
               <div className="flex items-start gap-3">
                 <div
@@ -494,12 +469,15 @@ export const CloudSyncModal: React.FC<CloudSyncModalProps> = ({
                 </div>
                 <div>
                   <div className="text-sm font-bold text-slate-900">
-                    {t('៣. ភ្ជាប់ចូល Gmail ដើម្បី Sync ស្វ័យប្រវត្តិ (ឥតគិតថ្លៃ)', '3. Connect Gmail for Auto-Sync (Free)')}
+                    {t(
+                      '១. ភ្ជាប់ Gmail ដើម្បី Auto-Sync ទូរស័ព្ទ ↔ កុំព្យូទ័រ (Real-Time)',
+                      '1. Connect Gmail for Live Auto-Sync (PC ↔ Phone)',
+                    )}
                   </div>
                   <p className="text-xs text-slate-600 mt-0.5 leading-relaxed">
                     {user ? (
                       <>
-                        {t('កំពុងភ្ជាប់ Gmail:', 'Connected Gmail:')}{' '}
+                        {t('កំពុងភ្ជាប់ Auto-Sync លើ Gmail:', 'Auto-Sync active on Gmail:')}{' '}
                         <span className="font-semibold text-slate-900">
                           {user.displayName ? `${user.displayName} (${user.email})` : user.email}
                         </span>
@@ -511,8 +489,8 @@ export const CloudSyncModal: React.FC<CloudSyncModalProps> = ({
                       </>
                     ) : (
                       t(
-                        'ភ្ជាប់ដោយប្រើគណនី Gmail របស់អ្នកដោយឥតគិតថ្លៃ (កញ្ចប់ Free Tier 50,000 reads/ថ្ងៃ — មិនទាមទារបង់ប្រាក់ ឬកាតធនាគារទេ) ដើម្បី Sync ស្វ័យប្រវត្តិរវាងទូរស័ព្ទ និងកុំព្យូទ័រ។',
-                        'Sign in with your Gmail free (Free Tier 50,000 reads/day — no credit card required) to auto-sync between phone and PC.',
+                        'ភ្ជាប់ Gmail ដូចគ្នាលើកុំព្យូទ័រ និងទូរស័ព្ទ (ឥតគិតថ្លៃ ១០០%) — កត់ត្រា Trade លើកុំព្យូទ័រ លោតចូលទូរស័ព្ទភ្លាមៗដោយស្វ័យប្រវត្តិ!',
+                        'Sign in with the same Gmail on PC & Phone (100% free) — trades sync automatically in real time!',
                       )
                     )}
                   </p>
@@ -520,15 +498,78 @@ export const CloudSyncModal: React.FC<CloudSyncModalProps> = ({
               </div>
               {user && (
                 <span className="text-[11px] font-semibold px-2 py-0.5 rounded-lg bg-emerald-100 text-emerald-800">
-                  {cloudSynced ? t('Synced', 'Synced') : t('Syncing...', 'Syncing...')}
+                  {cloudSynced ? t('Auto-Sync សកម្ម', 'Live Synced') : t('កំពុង Sync...', 'Syncing...')}
                 </span>
               )}
             </div>
 
             {authError && (
-              <div className="p-3 rounded-xl bg-rose-50 border border-rose-200 text-xs text-rose-700 font-medium flex items-start gap-2">
-                <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
-                <span>{authError}</span>
+              <div className="p-3 rounded-xl bg-rose-50 border border-rose-200 text-xs text-rose-800 space-y-2.5">
+                <div className="font-semibold flex items-start gap-2">
+                  <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
+                  <span>{authError}</span>
+                </div>
+
+                {isUnauthorizedDomain && (
+                  <div className="bg-white/90 rounded-lg border border-rose-200 p-2.5 space-y-2 text-slate-700">
+                    <div className="font-semibold text-slate-900">
+                      {t(
+                        'វិធីដោះស្រាយ ១០ វិនាទី (ធ្វើតែម្ដងគត់)៖',
+                        '10-second one-time fix:',
+                      )}
+                    </div>
+                    <ol className="list-decimal list-inside space-y-1 text-[11px] leading-relaxed">
+                      <li>
+                        {t('ចម្លង Domain នេះ៖', 'Copy this domain:')}{' '}
+                        <code className="px-1.5 py-0.5 rounded bg-slate-100 font-mono text-indigo-700 font-bold">
+                          {currentHostname}
+                        </code>
+                      </li>
+                      <li>
+                        {t(
+                          'បើក Firebase Console → Authentication → Settings → Authorized domains → Add domain',
+                          'Open Firebase Console → Authentication → Settings → Authorized domains → Add domain',
+                        )}
+                      </li>
+                      <li>
+                        {t(
+                          'បិទផ្ទាំងនេះហើយចុច «ភ្ជាប់ចូល Gmail» ម្ដងទៀត!',
+                          'Paste it, save, then click "Sign in with Gmail" again!',
+                        )}
+                      </li>
+                    </ol>
+                    <div className="flex flex-wrap items-center gap-2 pt-1">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          void handleCopyText(
+                            currentHostname,
+                            'DOMAIN',
+                            t(
+                              `បានចម្លង ${currentHostname} រួចរាល់!`,
+                              `Copied ${currentHostname}!`,
+                            ),
+                          )
+                        }
+                        className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-slate-900 text-white hover:bg-slate-800 text-[11px] font-semibold cursor-pointer"
+                      >
+                        {copiedType === 'DOMAIN' ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
+                        {copiedType === 'DOMAIN'
+                          ? t('បានចម្លង!', 'Copied!')
+                          : t('ចម្លង Domain', 'Copy Domain')}
+                      </button>
+                      <a
+                        href={FIREBASE_AUTH_DOMAINS_URL}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-indigo-600 text-white hover:bg-indigo-700 text-[11px] font-semibold"
+                      >
+                        <ExternalLink className="w-3 h-3" />
+                        {t('បើក Firebase Authorized Domains', 'Open Firebase Settings')}
+                      </a>
+                    </div>
+                  </div>
+                )}
               </div>
             )}
 
@@ -570,9 +611,243 @@ export const CloudSyncModal: React.FC<CloudSyncModalProps> = ({
                   <LogIn className="w-3.5 h-3.5" />
                   {isAuthBusy
                     ? t('កំពុងភ្ជាប់ Gmail...', 'Connecting Gmail...')
-                    : t('ភ្ជាប់ចូល Gmail (ឥតគិតថ្លៃ)', 'Sign in with Gmail (Free)')}
+                    : t('ភ្ជាប់ចូល Gmail (Auto-Sync)', 'Sign in with Gmail (Auto-Sync)')}
                 </button>
               )}
+            </div>
+          </div>
+
+          {/* 2. QR Code Phone Connection (Scan with Phone Camera) */}
+          <div className="rounded-2xl border border-teal-200 bg-gradient-to-br from-teal-50/60 to-emerald-50/40 p-4 space-y-3.5">
+            <div className="flex flex-wrap items-start justify-between gap-2">
+              <div className="flex items-start gap-3">
+                <div className="w-9 h-9 rounded-xl bg-teal-600 text-white flex items-center justify-center shrink-0">
+                  <Smartphone className="w-4 h-4" />
+                </div>
+                <div>
+                  <h3 className="text-sm font-bold text-slate-900">
+                    {t(
+                      '២. ស្កេន QR Code ភ្ជាប់ទៅទូរស័ព្ទ',
+                      '2. Scan QR Code to Connect Phone',
+                    )}
+                  </h3>
+                  <p className="text-xs text-slate-600 mt-0.5 leading-relaxed">
+                    {t(
+                      'ប្រើកាមេរ៉ាទូរស័ព្ទស្កេន QR ខាងក្រោមដើម្បីបើកកម្មវិធីលើទូរស័ព្ទភ្លាមៗ ឬផ្ញើទិន្នន័យដោយមិនបាច់ Login។',
+                      'Scan with your phone camera to open the app or transfer data immediately.',
+                    )}
+                  </p>
+                </div>
+              </div>
+              <div className="inline-flex p-0.5 bg-white rounded-lg border border-teal-200 text-[11px] font-semibold">
+                <button
+                  type="button"
+                  onClick={() => setPhoneQrMode('AUTO_GMAIL')}
+                  className={`px-2.5 py-1 rounded-md cursor-pointer transition-colors ${
+                    phoneQrMode === 'AUTO_GMAIL'
+                      ? 'bg-teal-600 text-white'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  {t('QR បើកលើទូរស័ព្ទ', 'App QR')}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setPhoneQrMode('INSTANT_QR')}
+                  className={`px-2.5 py-1 rounded-md cursor-pointer transition-colors ${
+                    phoneQrMode === 'INSTANT_QR'
+                      ? 'bg-teal-600 text-white'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  {t('QR ផ្ទេរទិន្នន័យ', 'Data QR')}
+                </button>
+              </div>
+            </div>
+
+            <div className="flex flex-col sm:flex-row items-center gap-4 bg-white rounded-xl border border-teal-100 p-3.5">
+              <div className="shrink-0 w-44 h-44 rounded-xl border border-slate-200 bg-white flex items-center justify-center p-2">
+                {phoneQrMode === 'AUTO_GMAIL' ? (
+                  appQrDataUrl ? (
+                    <img
+                      src={appQrDataUrl}
+                      alt={t('QR Code បើកកម្មវិធីលើទូរស័ព្ទ', 'Phone App QR Code')}
+                      className="w-full h-full object-contain"
+                    />
+                  ) : (
+                    <QrCode className="w-10 h-10 text-slate-300" />
+                  )
+                ) : dataQrDataUrl ? (
+                  <img
+                    src={dataQrDataUrl}
+                    alt={t('QR Code ផ្ទេរទិន្នន័យទៅទូរស័ព្ទ', 'Data Transfer QR Code')}
+                    className="w-full h-full object-contain"
+                  />
+                ) : (
+                  <div className="text-center px-2 space-y-1">
+                    <QrCode className="w-8 h-8 text-amber-500 mx-auto" />
+                    <p className="text-[11px] text-slate-600 leading-tight">
+                      {dataQrTooLarge
+                        ? t(
+                            'ទិន្នន័យធំជាង QR — សូមចុច «ចម្លង Sync Link» ផ្ញើតាម Telegram',
+                            'Too large for QR — use Copy Sync Link instead',
+                          )
+                        : t('កំពុងបង្កើត QR...', 'Generating QR...')}
+                    </p>
+                  </div>
+                )}
+              </div>
+
+              <div className="flex-1 space-y-2 text-xs text-slate-600">
+                {phoneQrMode === 'AUTO_GMAIL' ? (
+                  <>
+                    <div className="font-bold text-slate-900">
+                      {t('របៀបភ្ជាប់ Auto-Sync លើទូរស័ព្ទ៖', 'How to Auto-Sync on Phone:')}
+                    </div>
+                    <ol className="list-decimal list-inside space-y-1 leading-relaxed">
+                      <li>{t('ស្កេន QR នេះដោយកាមេរ៉ាទូរស័ព្ទ', 'Scan this QR with phone camera')}</li>
+                      <li>{t('ចុច «Install App» ដើម្បីដាក់លើអេក្រង់ទូរស័ព្ទ', 'Tap "Install App" on your phone')}</li>
+                      <li>
+                        {user
+                          ? t(
+                              `ចូល Gmail ដូចគ្នា (${user.email}) — ទិន្នន័យនឹង Auto-Sync ភ្លាមៗ!`,
+                              `Sign in with ${user.email} — data syncs automatically!`,
+                            )
+                          : t(
+                              'ភ្ជាប់ Gmail ដូចគ្នាទាំងកុំព្យូទ័រ និងទូរស័ព្ទ ដើម្បី Sync ស្វ័យប្រវត្តិ',
+                              'Sign in with the same Gmail on PC & Phone for live auto-sync',
+                            )}
+                      </li>
+                    </ol>
+                  </>
+                ) : (
+                  <>
+                    <div className="font-bold text-slate-900">
+                      {t('ផ្ទេរទិន្នន័យភ្លាមៗដោយមិនបាច់ Login៖', 'Instant transfer without login:')}
+                    </div>
+                    <p className="leading-relaxed">
+                      {t(
+                        'ស្កេន QR Code នេះលើទូរស័ព្ទ រួចចុច «បញ្ចូលបន្ថែម (Merge)» ដើម្បីយកកំណត់ត្រាទាំងអស់ចូលទូរស័ព្ទភ្លាមៗ។',
+                        'Scan this QR on your phone and tap Merge to import all records immediately.',
+                      )}
+                    </p>
+                  </>
+                )}
+
+                <div className="flex flex-wrap items-center gap-2 pt-1">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      void handleCopyText(
+                        currentOriginUrl,
+                        'APP_URL',
+                        t('បានចម្លង Link កម្មវិធីរួចរាល់!', 'App URL copied!'),
+                      )
+                    }
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-800 text-xs font-semibold cursor-pointer"
+                  >
+                    {copiedType === 'APP_URL' ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+                    {copiedType === 'APP_URL'
+                      ? t('បានចម្លង Link!', 'Copied!')
+                      : t('ចម្លង Link កម្មវិធី', 'Copy App Link')}
+                  </button>
+
+                  <button
+                    type="button"
+                    disabled={isEncoding}
+                    onClick={() => void handleCopySyncLinkOrCode('LINK')}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-teal-600 text-white hover:bg-teal-700 text-xs font-bold cursor-pointer disabled:opacity-60"
+                  >
+                    {copiedType === 'LINK' ? <Check className="w-3.5 h-3.5" /> : <Link2 className="w-3.5 h-3.5" />}
+                    {copiedType === 'LINK'
+                      ? t('បានចម្លង Link!', 'Link Copied!')
+                      : t('ចម្លង Sync Link (Telegram)', 'Copy Sync Link')}
+                  </button>
+
+                  <button
+                    type="button"
+                    disabled={isEncoding}
+                    onClick={() => void handleCopySyncLinkOrCode('CODE')}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white border border-teal-300 text-teal-800 hover:bg-teal-50 text-xs font-semibold cursor-pointer disabled:opacity-60"
+                  >
+                    {copiedType === 'CODE' ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+                    {copiedType === 'CODE'
+                      ? t('បានចម្លង Code!', 'Code Copied!')
+                      : t('ចម្លង Sync Code', 'Copy Sync Code')}
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            {/* Paste Sync Code/Link */}
+            <div className="pt-1 space-y-2">
+              <label className="block text-xs font-semibold text-slate-700">
+                {t('ទទួលទិន្នន័យពីឧបករណ៍ផ្សេង (Paste Sync Code ឬ Link នៅទីនេះ):', 'Receive from another device (Paste Sync Code or Link):')}
+              </label>
+              <div className="flex gap-2">
+                <input
+                  type="text"
+                  value={pasteCode}
+                  onChange={(e) => setPasteCode(e.target.value)}
+                  placeholder="XAUUSD_GZ1:... ឬ https://...#sync=..."
+                  className="flex-1 px-3 py-2 rounded-xl border border-teal-200 bg-white text-xs font-mono text-slate-800 focus:outline-none focus:ring-2 focus:ring-teal-500/30"
+                />
+                <button
+                  type="button"
+                  onClick={() => void handleDecodePastedCode()}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-slate-900 text-white hover:bg-slate-800 text-xs font-semibold whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  <ClipboardPaste className="w-3.5 h-3.5" />
+                  {t('ទាញយក', 'Load')}
+                </button>
+              </div>
+            </div>
+          </div>
+
+          {/* 3. File Backup & Restore (.json) */}
+          <div className="rounded-2xl border border-slate-200 p-4 space-y-3 bg-slate-50/60">
+            <div className="flex items-start gap-3">
+              <div className="w-9 h-9 rounded-xl bg-indigo-50 text-indigo-600 flex items-center justify-center shrink-0">
+                <HardDrive className="w-4 h-4" />
+              </div>
+              <div>
+                <h3 className="text-sm font-bold text-slate-900">
+                  {t('៣. ឯកសារ Backup ផ្ទាល់ខ្លួន (.json)', '3. Personal Backup File (.json)')}
+                </h3>
+                <p className="text-xs text-slate-500 mt-0.5">
+                  {t(
+                    'ទាញយកទុកក្នុងទូរស័ព្ទ, កុំព្យូទ័រ ឬ Google Drive ផ្ទាល់ខ្លួន (ឥតគិតថ្លៃ) ហើយស្តារមកវិញបានគ្រប់ពេល។',
+                    'Save directly to your phone, PC, or personal Google Drive and restore anytime.',
+                  )}
+                </p>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2.5">
+              <button
+                type="button"
+                onClick={handleDownloadJsonBackup}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-indigo-600 text-white hover:bg-indigo-700 text-xs font-semibold cursor-pointer"
+              >
+                <Download className="w-3.5 h-3.5" />
+                {t('ទាញយក Backup (.json)', 'Download Backup (.json)')}
+              </button>
+
+              <button
+                type="button"
+                onClick={() => fileInputRef.current?.click()}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-slate-300 bg-white hover:bg-slate-50 text-slate-700 text-xs font-semibold cursor-pointer"
+              >
+                <Upload className="w-3.5 h-3.5" />
+                {t('ស្តារពីឯកសារ (.json)', 'Restore from File (.json)')}
+              </button>
+              <input
+                ref={fileInputRef}
+                type="file"
+                accept=".json,application/json"
+                onChange={handleFileChange}
+                className="hidden"
+              />
             </div>
           </div>
         </div>
