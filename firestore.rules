@@ -17,7 +17,9 @@ service cloud.firestore {
     }
 
     function isSignedIn() {
-      return request.auth != null && request.auth.token.email_verified == true;
+      return request.auth != null
+        && request.auth.token.email_verified == true
+        && request.auth.token.email == 'phornsonghai11@gmail.com';
     }
 
     function isOwner(userId) {

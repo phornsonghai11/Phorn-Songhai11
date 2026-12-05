@@ -17,12 +17,14 @@ import {
   writeBatch,
 } from 'firebase/firestore';
 import {
+  AlertTriangle,
   Briefcase,
   CalendarDays,
   Clock,
   Cloud,
   Download,
   Languages,
+  Lock,
   LogIn,
   LogOut,
   Plus,
@@ -30,6 +32,7 @@ import {
   QrCode,
   RefreshCw,
   RotateCcw,
+  ShieldCheck,
   Smartphone,
   Trash,
 } from 'lucide-react';
@@ -98,6 +101,7 @@ const STORAGE_ENTRIES_KEY = 'xauusd_ledger_entries_v1';
 const STORAGE_TARGETS_LEGACY_KEY = 'xauusd_ledger_targets_v1';
 const STORAGE_PREFS_KEY = 'xauusd_ledger_prefs_v1';
 const STORAGE_UNSYNCED_KEY = 'xauusd_unsynced_local_v1';
+const OWNER_EMAIL = 'phornsonghai11@gmail.com';
 
 function markUnsyncedLocal(flag: boolean) {
   try {
@@ -465,12 +469,37 @@ export default function App() {
 
     const unsubAuth = onAuthStateChanged(auth, async (currentUser) => {
       cleanupListeners();
-      setUser(currentUser);
-      setAuthReady(true);
       setCloudSynced(false);
       hasCloudPrefsRef.current = false;
 
-      if (!currentUser) return;
+      if (!currentUser) {
+        setUser(null);
+        setAuthReady(true);
+        return;
+      }
+
+      const signedEmail = (currentUser.email || '').trim().toLowerCase();
+      const isAuthorizedOwner = Boolean(currentUser.emailVerified && signedEmail === OWNER_EMAIL);
+
+      if (!isAuthorizedOwner) {
+        setUser(null);
+        setAuthReady(true);
+        setAuthErrorCode('auth/owner-only');
+        setAuthError(
+          'គណនី Gmail នេះមិនមានសិទ្ធិបើកកម្មវិធីនេះទេ។ កម្មវិធីនេះចាក់សោសម្រាប់តែម្ចាស់គណនីប៉ុណ្ណោះ!',
+        );
+        try {
+          await signOut(auth);
+        } catch {
+          // ignore sign-out error
+        }
+        return;
+      }
+
+      setAuthError(null);
+      setAuthErrorCode(null);
+      setUser(currentUser);
+      setAuthReady(true);
 
       const uid = currentUser.uid;
 
@@ -1409,7 +1438,9 @@ export default function App() {
           err instanceof Error ? err.message : 'មិនអាចភ្ជាប់គណនី Google បានទេ សូមសាកល្បងម្តងទៀត។',
         );
       }
-      setIsCloudSyncModalOpen(true);
+      if (user) {
+        setIsCloudSyncModalOpen(true);
+      }
     } finally {
       setIsAuthBusy(false);
     }
@@ -1476,6 +1507,110 @@ export default function App() {
       idleClass: 'border-rose-200 bg-rose-50/70 text-rose-700 hover:border-rose-400 hover:bg-rose-100/80',
     },
   ];
+
+  const isOwnerAuthenticated = Boolean(
+    user && user.emailVerified && (user.email || '').trim().toLowerCase() === OWNER_EMAIL,
+  );
+
+  if (!authReady) {
+    return (
+      <>
+        <div className="min-h-screen flex items-center justify-center bg-slate-950 text-white p-6">
+          <div className="max-w-sm w-full rounded-3xl border border-slate-800 bg-slate-900/90 p-8 text-center space-y-4 shadow-2xl">
+            <div className="w-14 h-14 mx-auto rounded-2xl bg-amber-500/15 border border-amber-400/30 text-amber-400 flex items-center justify-center">
+              <ShieldCheck className="w-7 h-7 animate-pulse" />
+            </div>
+            <div className="space-y-1">
+              <h1 className="text-lg font-extrabold tracking-tight">XAUUSD Pro Journal</h1>
+              <p className="text-xs text-slate-400">
+                {t('កំពុងផ្ទៀងផ្ទាត់សិទ្ធិម្ចាស់កម្មវិធី...', 'Verifying owner access...')}
+              </p>
+            </div>
+          </div>
+        </div>
+        <OfflineIndicator />
+      </>
+    );
+  }
+
+  if (!isOwnerAuthenticated) {
+    return (
+      <>
+        <div className="min-h-screen flex items-center justify-center bg-gradient-to-br from-slate-950 via-slate-900 to-indigo-950 text-white p-4">
+          <div className="max-w-md w-full rounded-3xl border border-slate-800 bg-slate-900/95 backdrop-blur-md p-6 sm:p-8 shadow-2xl space-y-6">
+            <div className="flex items-center justify-between">
+              <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-xl border border-amber-400/40 bg-amber-500/15 text-amber-300 text-xs font-bold">
+                <Lock className="w-3.5 h-3.5" />
+                {t('កម្មវិធីផ្ទាល់ខ្លួន', 'Private Access')}
+              </span>
+              <div className="inline-flex items-center gap-1 p-1 rounded-xl border border-slate-700 bg-slate-800/80 text-xs">
+                <button
+                  type="button"
+                  onClick={() => setLang('km')}
+                  className={`px-2.5 py-1 rounded-lg font-semibold cursor-pointer ${
+                    lang === 'km' ? 'bg-teal-600 text-white' : 'text-slate-300 hover:text-white'
+                  }`}
+                >
+                  ខ្មែរ
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setLang('en')}
+                  className={`px-2.5 py-1 rounded-lg font-bold cursor-pointer ${
+                    lang === 'en' ? 'bg-indigo-600 text-white' : 'text-slate-300 hover:text-white'
+                  }`}
+                >
+                  EN
+                </button>
+              </div>
+            </div>
+
+            <div className="text-center space-y-3">
+              <div className="w-16 h-16 mx-auto rounded-2xl bg-gradient-to-br from-amber-500 via-orange-500 to-rose-500 text-white flex items-center justify-center shadow-lg shadow-amber-500/20">
+                <Lock className="w-8 h-8" />
+              </div>
+              <h1 className="text-xl font-extrabold tracking-tight text-white">
+                XAUUSD Pro Journal
+              </h1>
+              <p className="text-xs sm:text-sm text-slate-300 leading-relaxed">
+                {t(
+                  'ទិន្នន័យជួញដូរទាំងអស់ត្រូវបានការពារ និងចាក់សោ។ អនុញ្ញាតឱ្យចូលមើល និងកត់ត្រាបានតែម្ចាស់គណនីប៉ុណ្ណោះ។',
+                  'This trading journal is locked for privacy. Only the authorized owner account can unlock and view it.',
+                )}
+              </p>
+            </div>
+
+            {authError && (
+              <div className="p-3.5 rounded-2xl bg-rose-500/15 border border-rose-400/40 text-xs text-rose-200 flex items-start gap-2.5 leading-relaxed">
+                <AlertTriangle className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" />
+                <span>{authError}</span>
+              </div>
+            )}
+
+            <button
+              type="button"
+              onClick={handleGoogleSignIn}
+              disabled={isAuthBusy}
+              className="w-full inline-flex items-center justify-center gap-2 px-5 py-3.5 rounded-2xl bg-gradient-to-r from-amber-500 via-orange-500 to-rose-500 text-white font-bold text-sm shadow-lg shadow-amber-500/20 hover:opacity-95 transition-opacity cursor-pointer disabled:opacity-60"
+            >
+              <LogIn className="w-4 h-4" />
+              {isAuthBusy
+                ? t('កំពុងផ្ទៀងផ្ទាត់ Gmail...', 'Verifying Gmail...')
+                : t('ដោះសោដោយ Gmail ម្ចាស់កម្មវិធី', 'Unlock with Owner Gmail')}
+            </button>
+
+            <div className="text-center text-[11px] text-slate-400">
+              {t(
+                'ក្រោយពេលដោះសោ ទិន្នន័យនឹង Auto-Sync ដោយស្វ័យប្រវត្តិរវាងកុំព្យូទ័រ និងទូរស័ព្ទ។',
+                'Once unlocked, your journal auto-syncs across PC & Phone.',
+              )}
+            </div>
+          </div>
+        </div>
+        <OfflineIndicator />
+      </>
+    );
+  }
 
   return (
     <>
