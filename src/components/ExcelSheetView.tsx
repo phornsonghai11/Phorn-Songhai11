@@ -1094,8 +1094,8 @@ export const ExcelSheetView: React.FC<ExcelSheetViewProps> = ({
               <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
               <span>
                 {t(
-                  `បានស្កេន និងបញ្ចូលក្នុងតារាង Auto រួចរាល់: ${lastScannedImport.entries.length} កំណត់ត្រា`,
-                  `Scanned & Auto-Imported ${lastScannedImport.entries.length} rows into the table`,
+                  `បានស្កេន និងបញ្ចូលក្នុងតារាងរួចរាល់: ${lastScannedImport.entries.length} កំណត់ត្រា`,
+                  `Scanned & Saved ${lastScannedImport.entries.length} rows into the table`,
                 )}
               </span>
               {lastScannedImport.skippedDuplicates > 0 && (

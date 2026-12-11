@@ -5,12 +5,26 @@ import { ErrorBoundary } from './components/ErrorBoundary.tsx';
 import { LanguageProvider } from './contexts/LanguageContext.tsx';
 import './index.css';
 
-registerSW({
-  immediate: true,
-  onRegisterError() {
-    // Ignore preview-proxy auth redirect errors when running inside sandboxed preview
-  },
-});
+if (import.meta.env.DEV) {
+  if ('serviceWorker' in navigator) {
+    navigator.serviceWorker
+      .getRegistrations()
+      .then((regs) => Promise.all(regs.map((r) => r.unregister())))
+      .catch(() => {
+        // ignore
+      });
+  }
+} else {
+  const updateSW = registerSW({
+    immediate: true,
+    onNeedRefresh() {
+      updateSW(true);
+    },
+    onRegisterError() {
+      // Ignore preview-proxy auth redirect errors when running inside sandboxed preview
+    },
+  });
+}
 
 createRoot(document.getElementById('root')!).render(
   <ErrorBoundary>
