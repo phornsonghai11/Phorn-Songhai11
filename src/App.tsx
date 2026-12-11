@@ -392,7 +392,25 @@ export default function App() {
   entriesRef.current = entries;
   prefsRef.current = prefs;
 
-  const [activeTab, setActiveTab] = useState<DashboardTab>(DashboardTab.OVERVIEW);
+  const [activeTab, setActiveTabState] = useState<DashboardTab>(() => {
+    try {
+      const saved = sessionStorage.getItem('xauusd_active_tab');
+      if (saved && Object.values(DashboardTab).includes(saved as DashboardTab)) {
+        return saved as DashboardTab;
+      }
+    } catch {
+      // ignore
+    }
+    return DashboardTab.OVERVIEW;
+  });
+  const setActiveTab = (tab: DashboardTab) => {
+    setActiveTabState(tab);
+    try {
+      sessionStorage.setItem('xauusd_active_tab', tab);
+    } catch {
+      // ignore
+    }
+  };
   const [timeFilter, setTimeFilter] = useState<TimeFilter>(TimeFilter.THIS_MONTH);
   const [isModalOpen, setIsModalOpen] = useState(false);
   const [isAccountModalOpen, setIsAccountModalOpen] = useState(false);
@@ -1270,13 +1288,26 @@ export default function App() {
     }
   };
 
-  const handleImportEntries = async (imported: TradingEntry[]) => {
-    const preNormalized = imported.map((item, idx) => ({
-      ...item,
-      id: sanitizeId(item.id || `imp-${Date.now()}-${idx}`, 'imp'),
-      accountId: activeAccountId,
-    }));
-    const { freshEntries: normalized } = filterNonDuplicateEntries(accountEntries, preNormalized);
+  const handleImportEntries = async (
+    imported: TradingEntry[],
+    options?: { allowDuplicates?: boolean },
+  ) => {
+    const existingIds = new Set(entriesRef.current.map((e) => e.id));
+    const preNormalized = imported.map((item, idx) => {
+      let id = sanitizeId(item.id || `imp-${Date.now()}-${idx}`, 'imp');
+      if (existingIds.has(id)) {
+        id = sanitizeId(`${id}-${Date.now()}-${idx}`, 'imp');
+      }
+      existingIds.add(id);
+      return {
+        ...item,
+        id,
+        accountId: activeAccountId,
+      };
+    });
+    const normalized = options?.allowDuplicates
+      ? preNormalized
+      : filterNonDuplicateEntries(accountEntries, preNormalized).freshEntries;
     if (normalized.length === 0) return;
 
     setEntries((prev) => [...normalized, ...prev]);

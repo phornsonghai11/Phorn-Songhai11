@@ -6,7 +6,7 @@ import {
   TradingSession,
 } from '../types/trading';
 import { MTParseResult } from './mtImporter';
-import { filterNonDuplicateEntries, getTodayISO } from './tradingMath';
+import { getTodayISO } from './tradingMath';
 
 export interface MTPhotoScanResult extends MTParseResult {
   imageIndexById: Record<string, number>;
@@ -67,71 +67,81 @@ function normalizeSymbolToken(raw: string): string {
   return cleaned || 'XAUUSD';
 }
 
-async function preprocessScreenshotForOCR(file: File): Promise<HTMLCanvasElement> {
-  const dataUrl = await new Promise<string>((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => resolve(String(reader.result || ''));
-    reader.onerror = () => reject(new Error('Failed to read image file'));
-    reader.readAsDataURL(file);
-  });
+interface PreprocessedImage {
+  canvas: HTMLCanvasElement;
+  pixels: Uint8ClampedArray;
+  width: number;
+  height: number;
+}
 
-  const img = await new Promise<HTMLImageElement>((resolve, reject) => {
-    const image = new Image();
-    image.onload = () => resolve(image);
-    image.onerror = () => reject(new Error('Invalid image file'));
-    image.src = dataUrl;
-  });
+async function preprocessScreenshotForOCR(file: File): Promise<PreprocessedImage> {
+  const objectUrl = URL.createObjectURL(file);
+  try {
+    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+      const image = new Image();
+      image.onload = () => resolve(image);
+      image.onerror = () => reject(new Error('Invalid image file'));
+      image.src = objectUrl;
+    });
 
-  // Only upscale genuinely low-res images; HD mobile screenshots (800px+) are sharper at native 1x
-  const scale = img.width < 750 ? 2 : 1;
-  const maxDim = 2600;
-  let width = Math.round(img.width * scale);
-  let height = Math.round(img.height * scale);
-  if (width > maxDim || height > maxDim) {
-    const ratio = Math.min(maxDim / width, maxDim / height);
-    width = Math.round(width * ratio);
-    height = Math.round(height * ratio);
+    // Only upscale genuinely low-res images; HD mobile screenshots (800px+) are sharper at native 1x
+    const scale = img.width < 750 ? 2 : 1;
+    const maxDim = 2200;
+    let width = Math.round(img.width * scale);
+    let height = Math.round(img.height * scale);
+    if (width > maxDim || height > maxDim) {
+      const ratio = Math.min(maxDim / width, maxDim / height);
+      width = Math.round(width * ratio);
+      height = Math.round(height * ratio);
+    }
+
+    const canvas = document.createElement('canvas');
+    canvas.width = Math.max(1, width);
+    canvas.height = Math.max(1, height);
+    const ctx = canvas.getContext('2d');
+    if (!ctx) throw new Error('Canvas unavailable');
+
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = 'high';
+    ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+
+    // Measure average brightness to detect dark-mode vs light-mode MT5 screenshots
+    const imgData = ctx.getImageData(0, 0, canvas.width, canvas.height);
+    const d = imgData.data;
+    let sumLuma = 0;
+    const sampleCount = Math.max(1, Math.floor(d.length / 16));
+    for (let i = 0; i < d.length; i += 16) {
+      sumLuma += 0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2];
+    }
+    const avgLuma = sumLuma / sampleCount;
+    const isDarkMode = avgLuma < 128;
+
+    // Use max/min RGB channel so red loss numbers (-109.30) and blue buy text stay crisp dark on white,
+    // with gentle pivot=190 & contrast=1.22 so anti-aliased 1 vs 7 stroke edges remain undistorted.
+    const contrast = 1.22;
+    const pivot = 190;
+
+    for (let i = 0; i < d.length; i += 4) {
+      const r = d[i];
+      const g = d[i + 1];
+      const b = d[i + 2];
+      const val = isDarkMode ? 255 - Math.max(r, g, b) : Math.min(r, g, b);
+      const enhanced = Math.min(255, Math.max(0, (val - pivot) * contrast + pivot));
+      d[i] = enhanced;
+      d[i + 1] = enhanced;
+      d[i + 2] = enhanced;
+    }
+    ctx.putImageData(imgData, 0, 0);
+
+    return {
+      canvas,
+      pixels: d,
+      width: canvas.width,
+      height: canvas.height,
+    };
+  } finally {
+    URL.revokeObjectURL(objectUrl);
   }
-
-  const canvas = document.createElement('canvas');
-  canvas.width = Math.max(1, width);
-  canvas.height = Math.max(1, height);
-  const ctx = canvas.getContext('2d');
-  if (!ctx) throw new Error('Canvas unavailable');
-
-  ctx.imageSmoothingEnabled = true;
-  ctx.imageSmoothingQuality = 'high';
-  ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
-
-  // Measure average brightness to detect dark-mode vs light-mode MT5 screenshots
-  const imgData = ctx.getImageData(0, 0, canvas.width, canvas.height);
-  const d = imgData.data;
-  let sumLuma = 0;
-  const sampleCount = Math.max(1, Math.floor(d.length / 16));
-  for (let i = 0; i < d.length; i += 16) {
-    sumLuma += 0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2];
-  }
-  const avgLuma = sumLuma / sampleCount;
-  const isDarkMode = avgLuma < 128;
-
-  // Use max/min RGB channel so red loss numbers (-109.30) and blue buy text stay crisp dark on white,
-  // with gentle pivot=190 & contrast=1.22 so anti-aliased 1 vs 7 stroke edges remain undistorted.
-  const contrast = 1.22;
-  const pivot = 190;
-
-  for (let i = 0; i < d.length; i += 4) {
-    const r = d[i];
-    const g = d[i + 1];
-    const b = d[i + 2];
-    const val = isDarkMode ? 255 - Math.max(r, g, b) : Math.min(r, g, b);
-    const enhanced = Math.min(255, Math.max(0, (val - pivot) * contrast + pivot));
-    d[i] = enhanced;
-    d[i + 1] = enhanced;
-    d[i + 2] = enhanced;
-  }
-  ctx.putImageData(imgData, 0, 0);
-
-  return canvas;
 }
 
 const SUMMARY_LINE_RE =
@@ -651,12 +661,11 @@ function extractVisualLinesFromRecognition(
       }>;
     }> | null;
   },
-  canvas: HTMLCanvasElement,
+  preprocessed: PreprocessedImage,
 ): OCRVisualLine[] {
-  const imageWidth = canvas.width;
-  const imageHeight = canvas.height;
-  const ctx = canvas.getContext('2d');
-  const pixels = ctx ? ctx.getImageData(0, 0, imageWidth, imageHeight).data : null;
+  const imageWidth = preprocessed.width;
+  const imageHeight = preprocessed.height;
+  const pixels = preprocessed.pixels;
   const visualLines: OCRVisualLine[] = [];
 
   // Collect ALL words across all blocks and cluster strictly by horizontal yCenter so
@@ -822,33 +831,33 @@ export async function scanMTScreenshots(
 
     for (let i = 0; i < selected.length; i++) {
       currentFileIdx = i;
-      const canvas = await preprocessScreenshotForOCR(selected[i]);
+      const preprocessed = await preprocessScreenshotForOCR(selected[i]);
       try {
-        const { data } = await worker.recognize(canvas, {}, { blocks: true, text: true });
-        const visualLines = extractVisualLinesFromRecognition(data, canvas);
+        const { data } = await worker.recognize(
+          preprocessed.canvas,
+          {},
+          { blocks: true, text: true },
+        );
+        const visualLines = extractVisualLinesFromRecognition(data, preprocessed);
         const parsed = parseVisualLinesToResults(visualLines, activeAccountId, i);
 
-        // Deduplicate overlapping rows across consecutive scrolled screenshots
-        const xauDedup = filterNonDuplicateEntries(allXauusd, parsed.xauusdEntries);
-        const othDedup = filterNonDuplicateEntries(allOther, parsed.otherTradeEntries);
-        const cfDedup = filterNonDuplicateEntries(allCashflow, parsed.cashflowEntries);
-
-        allXauusd.push(...xauDedup.freshEntries);
-        allOther.push(...othDedup.freshEntries);
-        allCashflow.push(...cfDedup.freshEntries);
-        overlapDuplicatesRemoved +=
-          xauDedup.skippedDuplicates + othDedup.skippedDuplicates + cfDedup.skippedDuplicates;
+        allXauusd.push(...parsed.xauusdEntries);
+        allOther.push(...parsed.otherTradeEntries);
+        allCashflow.push(...parsed.cashflowEntries);
         totalSkipped += parsed.skippedRows;
 
         Object.assign(warningsById, parsed.warningsById);
         Object.assign(imageIndexById, parsed.imageIndexById);
       } finally {
         // Release canvas backing buffer immediately to prevent mobile Chrome RAM exhaustion on >2 images
-        canvas.width = 0;
-        canvas.height = 0;
+        preprocessed.canvas.width = 0;
+        preprocessed.canvas.height = 0;
       }
 
       onProgress?.(Math.min(98, Math.round(((i + 1) / selected.length) * 94 + 4)));
+      if (i < selected.length - 1) {
+        await new Promise((resolve) => setTimeout(resolve, 16));
+      }
     }
 
     onProgress?.(100);

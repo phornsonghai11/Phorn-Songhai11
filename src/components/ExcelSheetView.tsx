@@ -62,7 +62,7 @@ interface ExcelSheetViewProps {
   onDeleteEntry: (id: string) => void;
   onDeleteEntriesBatch?: (ids: string[]) => void;
   onQuickAddRow: () => void;
-  onImportEntries: (imported: TradingEntry[]) => void;
+  onImportEntries: (imported: TradingEntry[], options?: { allowDuplicates?: boolean }) => void;
 }
 
 interface ScannedImportSummary {
@@ -506,26 +506,15 @@ export const ExcelSheetView: React.FC<ExcelSheetViewProps> = ({
       ];
       const otherSkippedCount = useOtherTrades ? 0 : result.otherTradeEntries.length;
 
-      const { freshEntries, skippedDuplicates } = filterNonDuplicateEntries(allEntries, candidates);
-      const totalDuplicatesSkipped = result.overlapDuplicatesRemoved + skippedDuplicates;
-
-      if (freshEntries.length > 0) {
+      if (candidates.length > 0) {
         setScanReview({
-          rows: freshEntries,
+          rows: candidates,
           imageIndexById: result.imageIndexById,
           warningsById: result.warningsById,
-          skippedDuplicates: totalDuplicatesSkipped,
+          skippedDuplicates: 0,
           otherSkippedCount,
           scannedFileCount: result.scannedFileCount,
         });
-      } else {
-        setImportMsg(
-          t(
-            `កំណត់ត្រាទាំង ${candidates.length} ពីរូបភាពនេះមានរួចហើយក្នុងតារាង (បានបិទទិន្នន័យស្ទួន)។`,
-            `All ${candidates.length} trades from this screenshot already exist (duplicates blocked).`,
-          ),
-        );
-        setTimeout(() => setImportMsg(null), 5000);
       }
     } catch (err) {
       const detail = err instanceof Error ? err.message : '';
@@ -584,28 +573,12 @@ export const ExcelSheetView: React.FC<ExcelSheetViewProps> = ({
 
   const handleConfirmScanReview = () => {
     if (!scanReview || scanReview.rows.length === 0) return;
-    const { freshEntries, skippedDuplicates } = filterNonDuplicateEntries(
-      allEntries,
-      scanReview.rows,
-    );
-    const totalDupSkipped = scanReview.skippedDuplicates + skippedDuplicates;
-
-    if (freshEntries.length > 0) {
-      onImportEntries(freshEntries);
-      setLastScannedImport({
-        entries: freshEntries,
-        skippedDuplicates: totalDupSkipped,
-        otherSkippedCount: scanReview.otherSkippedCount,
-      });
-    } else {
-      setImportMsg(
-        t(
-          'កំណត់ត្រាទាំងអស់មានរួចហើយក្នុងតារាង (បានបិទទិន្នន័យស្ទួន)។',
-          'All reviewed rows already exist in this account (duplicates blocked).',
-        ),
-      );
-      setTimeout(() => setImportMsg(null), 5000);
-    }
+    onImportEntries(scanReview.rows, { allowDuplicates: true });
+    setLastScannedImport({
+      entries: scanReview.rows,
+      skippedDuplicates: 0,
+      otherSkippedCount: scanReview.otherSkippedCount,
+    });
     setScanReview(null);
   };
 
