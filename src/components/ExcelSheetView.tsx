@@ -84,6 +84,7 @@ export const ExcelSheetView: React.FC<ExcelSheetViewProps> = ({
   const [sortAsc, setSortAsc] = useState(false);
   const [importMsg, setImportMsg] = useState<string | null>(null);
   const [isScanningPhoto, setIsScanningPhoto] = useState(false);
+  const [scanProgress, setScanProgress] = useState<number>(0);
   const [mtPreview, setMtPreview] = useState<MTParseResult | null>(null);
   const [includeOtherSymbols, setIncludeOtherSymbols] = useState(false);
   const [includeMtCashflow, setIncludeMtCashflow] = useState(true);
@@ -262,10 +263,11 @@ export const ExcelSheetView: React.FC<ExcelSheetViewProps> = ({
     if (files.length === 0) return;
 
     setIsScanningPhoto(true);
+    setScanProgress(0);
     setImportMsg(null);
     setMtPreview(null);
     try {
-      const result = await scanMTScreenshots(files, activeAccountId);
+      const result = await scanMTScreenshots(files, activeAccountId, setScanProgress);
       const totalFound =
         result.xauusdEntries.length +
         result.otherTradeEntries.length +
@@ -294,7 +296,20 @@ export const ExcelSheetView: React.FC<ExcelSheetViewProps> = ({
       setTimeout(() => setImportMsg(null), 6500);
     } finally {
       setIsScanningPhoto(false);
+      setScanProgress(0);
     }
+  };
+
+  const handleRemovePreviewRow = (entryId: string) => {
+    setMtPreview((prev) => {
+      if (!prev) return null;
+      return {
+        ...prev,
+        xauusdEntries: prev.xauusdEntries.filter((r) => r.id !== entryId),
+        otherTradeEntries: prev.otherTradeEntries.filter((r) => r.id !== entryId),
+        cashflowEntries: prev.cashflowEntries.filter((r) => r.id !== entryId),
+      };
+    });
   };
 
   const handleConfirmMtImport = () => {
@@ -390,8 +405,8 @@ export const ExcelSheetView: React.FC<ExcelSheetViewProps> = ({
               <Camera className="w-3.5 h-3.5" />
             )}
             {isScanningPhoto
-              ? t('កំពុងអានរូប MT5...', 'Scanning MT5...')
-              : t('ស្កេនរូប MT5', 'Scan MT5 Photo')}
+              ? t(`កំពុងអានរូប (${scanProgress}%)...`, `Scanning (${scanProgress}%)...`)
+              : t('ស្កេនរូប MT5 (ឥតគិតថ្លៃ)', 'Scan MT5 Photo (Free)')}
           </button>
           <input
             ref={mtPhotoInputRef}
@@ -499,12 +514,12 @@ export const ExcelSheetView: React.FC<ExcelSheetViewProps> = ({
                 if (sampleRows.length === 0) return null;
                 return (
                   <div className="flex flex-wrap items-center gap-1.5 pt-1">
-                    {sampleRows.slice(0, 5).map((row) => {
+                    {sampleRows.slice(0, 8).map((row) => {
                       const net = getNetAmount(row);
                       return (
                         <span
                           key={row.id}
-                          className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-lg bg-white border border-teal-200/80 text-[11px] font-mono text-slate-700"
+                          className="inline-flex items-center gap-1.5 pl-2 pr-1 py-0.5 rounded-lg bg-white border border-teal-200/80 text-[11px] font-mono text-slate-700"
                         >
                           <span>{row.date}</span>
                           <span className="font-bold">
@@ -519,12 +534,20 @@ export const ExcelSheetView: React.FC<ExcelSheetViewProps> = ({
                           >
                             {formatSignedPrimaryMoney(net, currency)}
                           </span>
+                          <button
+                            type="button"
+                            onClick={() => handleRemovePreviewRow(row.id)}
+                            title={t('ដកជួរនេះចេញ', 'Remove row')}
+                            className="p-0.5 rounded hover:bg-slate-100 text-slate-400 hover:text-rose-600 cursor-pointer"
+                          >
+                            <X className="w-3 h-3" />
+                          </button>
                         </span>
                       );
                     })}
-                    {sampleRows.length > 5 && (
+                    {sampleRows.length > 8 && (
                       <span className="text-[11px] font-semibold text-teal-800">
-                        +{sampleRows.length - 5} {t('ទៀត', 'more')}
+                        +{sampleRows.length - 8} {t('ទៀត', 'more')}
                       </span>
                     )}
                   </div>

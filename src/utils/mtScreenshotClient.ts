@@ -1,3 +1,4 @@
+import { createWorker } from 'tesseract.js';
 import {
   EntryCategory,
   TradeDirection,
@@ -6,20 +7,6 @@ import {
 } from '../types/trading';
 import { MTParseResult } from './mtImporter';
 import { getTodayISO } from './tradingMath';
-
-interface ExtractedMTTrade {
-  type: 'BUY' | 'SELL' | 'DEPOSIT' | 'WITHDRAWAL';
-  symbol: string;
-  date: string;
-  hour: number;
-  lotSize: number;
-  entryPrice: number;
-  exitPrice: number;
-  profit: number;
-  commission: number;
-  swap: number;
-  ticket: string;
-}
 
 function sanitizeId(raw: string, fallbackPrefix = 'mt'): string {
   const cleaned = String(raw || '').replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 110);
@@ -39,9 +26,38 @@ function inferTradingSession(hour: number): TradingSession {
   return TradingSession.NEW_YORK;
 }
 
-async function compressScreenshotForOCR(
-  file: File,
-): Promise<{ mimeType: string; data: string }> {
+function normalizeNumberToken(raw: string): number {
+  let str = raw
+    .trim()
+    .replace(/[−–—]/g, '-')
+    .replace(/\s+/g, '')
+    .replace(/O/g, '0');
+  if (!str) return 0;
+
+  // Handle comma decimal vs thousands separator
+  if (str.includes(',') && !str.includes('.')) {
+    const parts = str.split(',');
+    if (parts.length === 2 && parts[1].length <= 3) {
+      str = `${parts[0]}.${parts[1]}`;
+    } else {
+      str = str.replace(/,/g, '');
+    }
+  } else {
+    str = str.replace(/,/g, '');
+  }
+  const n = Number(str);
+  return Number.isFinite(n) ? n : 0;
+}
+
+function normalizeSymbolToken(raw: string): string {
+  const cleaned = raw.trim().toUpperCase().replace(/[^A-Z0-9._-]/g, '');
+  if (/^XAU[A-Z0-9]{2,4}$/.test(cleaned) || cleaned.includes('XAUVSD') || cleaned.includes('XAUU5D')) {
+    return cleaned.replace('XAUVSD', 'XAUUSD').replace('XAUU5D', 'XAUUSD');
+  }
+  return cleaned || 'XAUUSD';
+}
+
+async function preprocessScreenshotForOCR(file: File): Promise<HTMLCanvasElement> {
   const dataUrl = await new Promise<string>((resolve, reject) => {
     const reader = new FileReader();
     reader.onload = () => resolve(String(reader.result || ''));
@@ -49,114 +65,182 @@ async function compressScreenshotForOCR(
     reader.readAsDataURL(file);
   });
 
-  // Load into Image to resize oversized mobile screenshots cleanly while keeping numbers sharp
   const img = await new Promise<HTMLImageElement>((resolve, reject) => {
     const image = new Image();
     image.onload = () => resolve(image);
-    image.onerror = () => reject(new Error('Invalid image format'));
+    image.onerror = () => reject(new Error('Invalid image file'));
     image.src = dataUrl;
   });
 
-  const maxSide = 1600;
-  let { width, height } = img;
-  if (width > maxSide || height > maxSide) {
-    if (width >= height) {
-      height = Math.round((height * maxSide) / width);
-      width = maxSide;
-    } else {
-      width = Math.round((width * maxSide) / height);
-      height = maxSide;
-    }
+  // Upscale mobile screenshots to improve decimal dot & minus sign recognition
+  const scale = img.width < 1200 ? 2 : 1;
+  const maxDim = 2600;
+  let width = Math.round(img.width * scale);
+  let height = Math.round(img.height * scale);
+  if (width > maxDim || height > maxDim) {
+    const ratio = Math.min(maxDim / width, maxDim / height);
+    width = Math.round(width * ratio);
+    height = Math.round(height * ratio);
   }
 
   const canvas = document.createElement('canvas');
   canvas.width = Math.max(1, width);
   canvas.height = Math.max(1, height);
   const ctx = canvas.getContext('2d');
-  if (!ctx) {
-    throw new Error('Canvas unavailable');
-  }
+  if (!ctx) throw new Error('Canvas unavailable');
+
   ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
 
-  const outputUrl = canvas.toDataURL('image/jpeg', 0.88);
-  const commaIdx = outputUrl.indexOf(',');
-  const base64 = commaIdx >= 0 ? outputUrl.slice(commaIdx + 1) : outputUrl;
-  return {
-    mimeType: 'image/jpeg',
-    data: base64,
-  };
+  // Measure average brightness to auto-invert dark-mode MT5 screenshots
+  const imgData = ctx.getImageData(0, 0, canvas.width, canvas.height);
+  const d = imgData.data;
+  let sumLuma = 0;
+  const sampleCount = Math.max(1, Math.floor(d.length / 16));
+  for (let i = 0; i < d.length; i += 16) {
+    sumLuma += 0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2];
+  }
+  const avgLuma = sumLuma / sampleCount;
+  const isDarkMode = avgLuma < 128;
+
+  const contrast = 1.3;
+  const intercept = 128 * (1 - contrast);
+
+  for (let i = 0; i < d.length; i += 4) {
+    let luma = 0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2];
+    if (isDarkMode) {
+      luma = 255 - luma;
+    }
+    const enhanced = Math.min(255, Math.max(0, luma * contrast + intercept));
+    d[i] = enhanced;
+    d[i + 1] = enhanced;
+    d[i + 2] = enhanced;
+  }
+  ctx.putImageData(imgData, 0, 0);
+
+  return canvas;
 }
 
-export async function scanMTScreenshots(
-  files: File[],
+const SUMMARY_LINE_RE =
+  /^(profit|deposit|withdrawal|credit|swap|commission|balance|trades|positions|orders|deals)\s*[:]/i;
+const TRADE_ANCHOR_RE =
+  /\b([A-Z]{4,10}(?:[._-][A-Z0-9]{1,5})?)\b[,\s]+(buy|sell)\b(?:\s+(?:in|out))?[,\s]+([0-9O]+(?:[.,][0-9]+)?)/i;
+const BALANCE_ANCHOR_RE = /^(balance|deposit|withdrawal)\b(?![\s]*:)/i;
+const DATE_TIME_RE =
+  /(\d{4})[.\-/](\d{1,2})[.\-/](\d{1,2})(?:[T\s]+(\d{1,2}):(\d{2})(?::\d{2})?)?/;
+const PRICE_RANGE_RE =
+  /(\d{2,5}[.,]\d{1,3})\s*(?:->|→|=>|»|to|\s-\s|-)\s*(\d{2,5}[.,]\d{1,3})/;
+
+function extractTrailingMoneyValues(line: string): number[] {
+  // Remove date/time and price arrows first so we don't confuse prices/dates with P&L
+  const cleaned = line
+    .replace(DATE_TIME_RE, ' ')
+    .replace(PRICE_RANGE_RE, ' ')
+    .replace(TRADE_ANCHOR_RE, ' ');
+
+  const matches = cleaned.match(/[+-−–]?\s*\d{1,3}(?:[ \u00A0]\d{3})*(?:[.,]\d{2})|[+-−–]?\s*\d+[.,]\d{2}/g);
+  if (!matches) return [];
+  return matches.map(normalizeNumberToken).filter((n) => Number.isFinite(n));
+}
+
+function parseOCRTextToResults(
+  fullText: string,
   activeAccountId: string,
-): Promise<MTParseResult> {
-  const selected = files.slice(0, 5);
-  if (selected.length === 0) {
-    throw new Error('No screenshot selected');
+): {
+  xauusdEntries: TradingEntry[];
+  otherTradeEntries: TradingEntry[];
+  cashflowEntries: TradingEntry[];
+  skippedRows: number;
+} {
+  const lines = fullText
+    .split(/\r?\n/)
+    .map((l) => l.trim().replace(/[−–]/g, '-'))
+    .filter((l) => l.length > 0);
+
+  interface RawBlock {
+    kind: 'TRADE' | 'BALANCE';
+    lines: string[];
   }
 
-  const compressedImages = await Promise.all(selected.map(compressScreenshotForOCR));
+  const blocks: RawBlock[] = [];
+  let current: RawBlock | null = null;
 
-  const res = await fetch('/api/parse-mt-screenshot', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      images: compressedImages,
-      defaultDate: getTodayISO(),
-    }),
-  });
+  for (const line of lines) {
+    if (SUMMARY_LINE_RE.test(line)) {
+      current = null;
+      continue;
+    }
 
-  const payload = (await res.json().catch(() => ({}))) as {
-    trades?: ExtractedMTTrade[];
-    error?: string;
-  };
+    if (TRADE_ANCHOR_RE.test(line)) {
+      if (current) blocks.push(current);
+      current = { kind: 'TRADE', lines: [line] };
+      continue;
+    }
 
-  if (!res.ok) {
-    throw new Error(payload.error || `Server error (${res.status})`);
+    if (BALANCE_ANCHOR_RE.test(line)) {
+      if (current) blocks.push(current);
+      current = { kind: 'BALANCE', lines: [line] };
+      continue;
+    }
+
+    if (current && current.lines.length < 4) {
+      current.lines.push(line);
+    }
   }
+  if (current) blocks.push(current);
 
-  const rawTrades = Array.isArray(payload.trades) ? payload.trades : [];
   const xauusdEntries: TradingEntry[] = [];
   const otherTradeEntries: TradingEntry[] = [];
   const cashflowEntries: TradingEntry[] = [];
   const seenIds = new Set<string>();
   let skippedRows = 0;
+  const fallbackDate = getTodayISO();
 
-  rawTrades.forEach((item, idx) => {
-    const cleanDate = /^\d{4}-\d{2}-\d{2}$/.test(String(item.date || ''))
-      ? String(item.date)
-      : getTodayISO();
-    const cleanTicket = String(item.ticket || '').replace(/[#\s]/g, '').trim();
-    const profit = Number(item.profit) || 0;
-    const commission = Number(item.commission) || 0;
-    const swap = Number(item.swap) || 0;
+  blocks.forEach((block, idx) => {
+    const joined = block.lines.join(' \n ');
 
-    if (item.type === 'DEPOSIT' || item.type === 'WITHDRAWAL') {
-      if (profit === 0) {
+    // Date & Hour
+    const dtMatch = joined.match(DATE_TIME_RE);
+    let date = fallbackDate;
+    let hour = -1;
+    if (dtMatch) {
+      const y = dtMatch[1];
+      const m = dtMatch[2].padStart(2, '0');
+      const d = dtMatch[3].padStart(2, '0');
+      date = `${y}-${m}-${d}`;
+      if (dtMatch[4] !== undefined) {
+        hour = Math.min(23, Math.max(0, Number(dtMatch[4])));
+      }
+    }
+
+    if (block.kind === 'BALANCE') {
+      const anchorMatch = block.lines[0].match(BALANCE_ANCHOR_RE);
+      const kindWord = (anchorMatch?.[1] || 'balance').toLowerCase();
+      const nums = extractTrailingMoneyValues(block.lines.join(' '));
+      const amount = nums[nums.length - 1] ?? 0;
+      if (amount === 0) {
         skippedRows += 1;
         return;
       }
-      const isDeposit = item.type === 'DEPOSIT' || profit > 0;
-      const idSeed = cleanTicket
-        ? `mt-bal-${cleanTicket}`
-        : `mt-img-bal-${cleanDate}-${isDeposit ? 'dep' : 'wd'}-${Math.round(Math.abs(profit) * 100)}-${idx}`;
-      const id = sanitizeId(idSeed, 'mt-bal');
+      const isDeposit = kindWord === 'deposit' || (kindWord !== 'withdrawal' && amount > 0);
+      const id = sanitizeId(
+        `mt-img-bal-${date}-${isDeposit ? 'dep' : 'wd'}-${Math.round(Math.abs(amount) * 100)}`,
+        'mt-bal',
+      );
       if (seenIds.has(id)) return;
       seenIds.add(id);
 
       cashflowEntries.push({
         id,
         accountId: activeAccountId,
-        date: cleanDate,
+        date,
         category: isDeposit ? EntryCategory.DEPOSIT : EntryCategory.WITHDRAWAL,
         direction: TradeDirection.NONE,
         session: TradingSession.GENERAL,
         lotSize: 0,
-        grossAmount: isDeposit ? Math.abs(profit) : -Math.abs(profit),
+        grossAmount: isDeposit ? Math.abs(amount) : -Math.abs(amount),
         fee: 0,
         setup: isDeposit ? 'ដាក់ប្រាក់ Broker' : 'ដកប្រាក់ Broker',
-        note: cleanTicket ? `MT5 Photo #${cleanTicket}` : 'MT5 Photo Balance',
+        note: 'MT5 Photo Balance',
         emotion: '',
         mistakeTag: '',
         chartUrl: '',
@@ -164,16 +248,62 @@ export async function scanMTScreenshots(
       return;
     }
 
-    if (item.type !== 'BUY' && item.type !== 'SELL') {
+    // TRADE block
+    const anchor = block.lines[0].match(TRADE_ANCHOR_RE);
+    if (!anchor) {
       skippedRows += 1;
       return;
     }
 
-    const direction = item.type === 'BUY' ? TradeDirection.BUY : TradeDirection.SELL;
-    const symbol = String(item.symbol || 'XAUUSD').trim().toUpperCase();
-    const lotSize = Math.max(0, Number(item.lotSize) || 0);
-    const entryPrice = Math.max(0, Number(item.entryPrice) || 0);
-    const exitPrice = Math.max(0, Number(item.exitPrice) || 0);
+    const symbol = normalizeSymbolToken(anchor[1]);
+    const direction =
+      anchor[2].toLowerCase() === 'buy' ? TradeDirection.BUY : TradeDirection.SELL;
+    const lotSize = Math.max(0, normalizeNumberToken(anchor[3]));
+
+    const priceMatch = joined.match(PRICE_RANGE_RE);
+    const entryPrice = priceMatch ? normalizeNumberToken(priceMatch[1]) : 0;
+    const exitPrice = priceMatch ? normalizeNumberToken(priceMatch[2]) : 0;
+
+    // Commission & swap if expanded in screenshot
+    let commission = 0;
+    let swap = 0;
+    for (const ln of block.lines) {
+      if (/comm/i.test(ln)) {
+        const vals = extractTrailingMoneyValues(ln);
+        if (vals.length > 0) commission = vals[vals.length - 1];
+      } else if (/swap/i.test(ln)) {
+        const vals = extractTrailingMoneyValues(ln);
+        if (vals.length > 0) swap = vals[vals.length - 1];
+      }
+    }
+
+    // Extract Profit: scan lines skipping commission/swap/SL/TP lines
+    const profitCandidates: number[] = [];
+    for (const ln of block.lines) {
+      if (/^(s\s*\/\s*l|t\s*\/\s*p|sl|tp|comm|swap|id|order)/i.test(ln)) continue;
+      const vals = extractTrailingMoneyValues(ln);
+      for (const v of vals) {
+        profitCandidates.push(v);
+      }
+    }
+
+    if (profitCandidates.length === 0) {
+      skippedRows += 1;
+      return;
+    }
+
+    let profit = profitCandidates[profitCandidates.length - 1];
+
+    // Mathematical sign verification using entry vs exit price if both exist
+    if (entryPrice > 0 && exitPrice > 0) {
+      const priceDiff =
+        direction === TradeDirection.BUY ? exitPrice - entryPrice : entryPrice - exitPrice;
+      if (priceDiff < -0.25 && profit > 0) {
+        profit = -Math.abs(profit);
+      } else if (priceDiff > 0.25 && profit < 0 && Math.abs(profit) > 1) {
+        profit = Math.abs(profit);
+      }
+    }
 
     const netFeeImpact = commission + swap;
     let grossAmount = Number(profit.toFixed(2));
@@ -185,34 +315,28 @@ export async function scanMTScreenshots(
       fee = 0;
     }
 
-    const gold = !symbol || isGoldSymbol(symbol);
+    const gold = isGoldSymbol(symbol);
     let pips: number | undefined;
     if (gold && entryPrice > 0 && exitPrice > 0) {
-      const diff = direction === TradeDirection.BUY ? exitPrice - entryPrice : entryPrice - exitPrice;
+      const diff =
+        direction === TradeDirection.BUY ? exitPrice - entryPrice : entryPrice - exitPrice;
       pips = Math.round(diff * 10);
     }
 
-    const idSeed = cleanTicket
-      ? `mt-${cleanTicket}`
-      : `mt-img-${cleanDate}-${symbol}-${item.type}-${Math.round(lotSize * 100)}-${Math.round(entryPrice * 100)}-${Math.round(profit * 100)}`;
-    let id = sanitizeId(idSeed, 'mt-img');
-    if (seenIds.has(id)) {
-      id = sanitizeId(`${id}-${idx}`, 'mt-img');
-    }
+    const baseId = sanitizeId(
+      `mt-img-${date}-${symbol}-${direction}-${Math.round(lotSize * 100)}-${Math.round(entryPrice * 100)}-${Math.round(profit * 100)}`,
+      'mt-img',
+    );
+    const id = seenIds.has(baseId) ? `${baseId}-${idx}` : baseId;
     seenIds.add(id);
-
-    const noteParts = [
-      symbol || 'XAUUSD',
-      cleanTicket ? `#${cleanTicket}` : 'MT5 Photo',
-    ].filter(Boolean);
 
     const entry: TradingEntry = {
       id,
       accountId: activeAccountId,
-      date: cleanDate,
+      date,
       category: EntryCategory.TRADE,
       direction,
-      session: inferTradingSession(Number(item.hour)),
+      session: inferTradingSession(hour),
       lotSize: Number(lotSize.toFixed(2)),
       ...(entryPrice > 0 ? { entryPrice } : {}),
       ...(exitPrice > 0 ? { exitPrice } : {}),
@@ -220,7 +344,7 @@ export async function scanMTScreenshots(
       grossAmount,
       fee,
       setup: 'MT5 Photo Import',
-      note: noteParts.join(' · ').slice(0, 500),
+      note: `${symbol} · MT5 Photo`.slice(0, 500),
       emotion: '',
       mistakeTag: '',
       chartUrl: '',
@@ -233,11 +357,47 @@ export async function scanMTScreenshots(
     }
   });
 
-  return {
-    formatLabel: 'MT5',
-    xauusdEntries,
-    otherTradeEntries,
-    cashflowEntries,
-    skippedRows,
-  };
+  return { xauusdEntries, otherTradeEntries, cashflowEntries, skippedRows };
+}
+
+export async function scanMTScreenshots(
+  files: File[],
+  activeAccountId: string,
+  onProgress?: (percent: number) => void,
+): Promise<MTParseResult> {
+  const selected = files.slice(0, 5);
+  if (selected.length === 0) {
+    throw new Error('No screenshot selected');
+  }
+
+  onProgress?.(5);
+
+  const worker = await createWorker('eng', 1, {
+    logger: (m) => {
+      if (m.status === 'recognizing text' && typeof m.progress === 'number') {
+        onProgress?.(Math.min(95, Math.max(10, Math.round(m.progress * 90))));
+      }
+    },
+  });
+
+  try {
+    const texts: string[] = [];
+    for (let i = 0; i < selected.length; i++) {
+      const canvas = await preprocessScreenshotForOCR(selected[i]);
+      const {
+        data: { text },
+      } = await worker.recognize(canvas);
+      texts.push(text || '');
+      onProgress?.(Math.min(98, Math.round(((i + 1) / selected.length) * 95)));
+    }
+
+    const merged = parseOCRTextToResults(texts.join('\n'), activeAccountId);
+    onProgress?.(100);
+    return {
+      formatLabel: 'MT5',
+      ...merged,
+    };
+  } finally {
+    await worker.terminate();
+  }
 }
