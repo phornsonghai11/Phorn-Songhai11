@@ -33,6 +33,7 @@ import {
   SETUP_PRESETS,
   exportToCSV,
   exportToExcelWorkbook,
+  filterNonDuplicateEntries,
   formatPercent,
   formatPrimaryMoney,
   formatSecondaryKHR,
@@ -254,8 +255,26 @@ export const ExcelSheetView: React.FC<ExcelSheetViewProps> = ({
             mistakeTag: String(item.mistakeTag || ''),
             chartUrl: String(item.chartUrl || ''),
           }));
-          onImportEntries(normalized);
-          setImportMsg(`បាននាំចូល ${normalized.length} ជួរដោយជោគជ័យ!`);
+          const { freshEntries, skippedDuplicates } = filterNonDuplicateEntries(
+            allEntries,
+            normalized,
+          );
+          if (freshEntries.length > 0) {
+            onImportEntries(freshEntries);
+            setImportMsg(
+              t(
+                `បាននាំចូល ${freshEntries.length} ជួរដោយជោគជ័យ${skippedDuplicates > 0 ? ` (បិទទិន្នន័យស្ទួន ${skippedDuplicates})` : ''}!`,
+                `Imported ${freshEntries.length} rows${skippedDuplicates > 0 ? ` (${skippedDuplicates} duplicate(s) blocked)` : ''}!`,
+              ),
+            );
+          } else {
+            setImportMsg(
+              t(
+                `ទិន្នន័យទាំង ${normalized.length} ជួរមានរួចហើយ (បានបិទទិន្នន័យស្ទួន)។`,
+                `All ${normalized.length} rows already exist (duplicates blocked).`,
+              ),
+            );
+          }
         }
       } else {
         const lines = text.split(/\r?\n/).filter((l) => l.trim().length > 0);
@@ -294,8 +313,26 @@ export const ExcelSheetView: React.FC<ExcelSheetViewProps> = ({
           });
         }
         if (imported.length > 0) {
-          onImportEntries(imported);
-          setImportMsg(`បាននាំចូល ${imported.length} ជួរពី CSV!`);
+          const { freshEntries, skippedDuplicates } = filterNonDuplicateEntries(
+            allEntries,
+            imported,
+          );
+          if (freshEntries.length > 0) {
+            onImportEntries(freshEntries);
+            setImportMsg(
+              t(
+                `បាននាំចូល ${freshEntries.length} ជួរពី CSV${skippedDuplicates > 0 ? ` (បិទទិន្នន័យស្ទួន ${skippedDuplicates})` : ''}!`,
+                `Imported ${freshEntries.length} rows from CSV${skippedDuplicates > 0 ? ` (${skippedDuplicates} duplicate(s) blocked)` : ''}!`,
+              ),
+            );
+          } else {
+            setImportMsg(
+              t(
+                `ទិន្នន័យទាំង ${imported.length} ជួរពី CSV មានរួចហើយ (បានបិទទិន្នន័យស្ទួន)។`,
+                `All ${imported.length} CSV rows already exist (duplicates blocked).`,
+              ),
+            );
+          }
         }
       }
     } catch {
@@ -375,9 +412,7 @@ export const ExcelSheetView: React.FC<ExcelSheetViewProps> = ({
       ];
       const otherSkippedCount = useOtherTrades ? 0 : result.otherTradeEntries.length;
 
-      const existingIds = new Set(allEntries.map((item) => item.id));
-      const freshEntries = candidates.filter((item) => !existingIds.has(item.id));
-      const skippedDuplicates = candidates.length - freshEntries.length;
+      const { freshEntries, skippedDuplicates } = filterNonDuplicateEntries(allEntries, candidates);
 
       if (freshEntries.length > 0) {
         onImportEntries(freshEntries);
@@ -389,8 +424,8 @@ export const ExcelSheetView: React.FC<ExcelSheetViewProps> = ({
       } else {
         setImportMsg(
           t(
-            `កំណត់ត្រាទាំង ${candidates.length} ពីរូបភាពនេះមានរួចហើយក្នុងតារាង។`,
-            `All ${candidates.length} trades from this screenshot already exist in the table.`,
+            `កំណត់ត្រាទាំង ${candidates.length} ពីរូបភាពនេះមានរួចហើយក្នុងតារាង (បានបិទទិន្នន័យស្ទួន)។`,
+            `All ${candidates.length} trades from this screenshot already exist (duplicates blocked).`,
           ),
         );
         setTimeout(() => setImportMsg(null), 5000);
@@ -444,28 +479,26 @@ export const ExcelSheetView: React.FC<ExcelSheetViewProps> = ({
 
   const handleConfirmMtImport = () => {
     if (!mtPreview) return;
-    const existingIds = new Set(allEntries.map((item) => item.id));
     const candidates: TradingEntry[] = [
       ...mtPreview.xauusdEntries,
       ...(includeOtherSymbols ? mtPreview.otherTradeEntries : []),
       ...(includeMtCashflow ? mtPreview.cashflowEntries : []),
     ];
-    const freshEntries = candidates.filter((item) => !existingIds.has(item.id));
-    const skippedDuplicates = candidates.length - freshEntries.length;
+    const { freshEntries, skippedDuplicates } = filterNonDuplicateEntries(allEntries, candidates);
 
     if (freshEntries.length > 0) {
       onImportEntries(freshEntries);
       setImportMsg(
         t(
-          `បាននាំចូល ${freshEntries.length} ជួរពី ${mtPreview.formatLabel} ជោគជ័យ${skippedDuplicates > 0 ? ` (រំលងទិន្នន័យស្ទួន ${skippedDuplicates})` : ''}!`,
-          `Imported ${freshEntries.length} rows from ${mtPreview.formatLabel}${skippedDuplicates > 0 ? ` (${skippedDuplicates} duplicates skipped)` : ''}!`,
+          `បាននាំចូល ${freshEntries.length} ជួរពី ${mtPreview.formatLabel} ជោគជ័យ${skippedDuplicates > 0 ? ` (បិទទិន្នន័យស្ទួន ${skippedDuplicates})` : ''}!`,
+          `Imported ${freshEntries.length} rows from ${mtPreview.formatLabel}${skippedDuplicates > 0 ? ` (${skippedDuplicates} duplicate(s) blocked)` : ''}!`,
         ),
       );
     } else {
       setImportMsg(
         t(
-          `កំណត់ត្រាទាំង ${candidates.length} មានរួចហើយក្នុងតារាង (គ្មានទិន្នន័យថ្មីត្រូវបន្ថែម)។`,
-          `All ${candidates.length} rows already exist in this account.`,
+          `កំណត់ត្រាទាំង ${candidates.length} មានរួចហើយក្នុងតារាង (បានបិទទិន្នន័យស្ទួន)។`,
+          `All ${candidates.length} rows already exist in this account (duplicates blocked).`,
         ),
       );
     }

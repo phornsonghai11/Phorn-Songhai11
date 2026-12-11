@@ -85,6 +85,7 @@ import {
   deleteLocalScreenshot,
   exportToExcelWorkbook,
   filterEntriesByTime,
+  filterNonDuplicateEntries,
   formatKhmerDate,
   getDefaultTargetSettings,
   getTodayISO,
@@ -1270,19 +1271,12 @@ export default function App() {
   };
 
   const handleImportEntries = async (imported: TradingEntry[]) => {
-    const existingIds = new Set(entries.map((e) => e.id));
-    const normalized: TradingEntry[] = [];
-    for (let idx = 0; idx < imported.length; idx++) {
-      const item = imported[idx];
-      const cleanId = sanitizeId(item.id || `imp-${Date.now()}-${idx}`, 'imp');
-      if (existingIds.has(cleanId)) continue;
-      existingIds.add(cleanId);
-      normalized.push({
-        ...item,
-        id: cleanId,
-        accountId: activeAccountId,
-      });
-    }
+    const preNormalized = imported.map((item, idx) => ({
+      ...item,
+      id: sanitizeId(item.id || `imp-${Date.now()}-${idx}`, 'imp'),
+      accountId: activeAccountId,
+    }));
+    const { freshEntries: normalized } = filterNonDuplicateEntries(accountEntries, preNormalized);
     if (normalized.length === 0) return;
 
     setEntries((prev) => [...normalized, ...prev]);

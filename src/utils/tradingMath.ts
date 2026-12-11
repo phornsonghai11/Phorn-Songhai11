@@ -1291,3 +1291,48 @@ export function exportToCSV(entries: TradingEntry[], startingCapital: number) {
   a.click();
   URL.revokeObjectURL(url);
 }
+
+export function getEntryFingerprint(entry: TradingEntry): string {
+  const lot = (Number(entry.lotSize) || 0).toFixed(2);
+  const net = getNetAmount(entry).toFixed(2);
+  return `${entry.date}|${entry.category}|${entry.direction}|${lot}|${net}`;
+}
+
+export function filterNonDuplicateEntries(
+  existing: TradingEntry[],
+  incoming: TradingEntry[],
+): { freshEntries: TradingEntry[]; skippedDuplicates: number } {
+  const seenIds = new Set(existing.map((e) => e.id));
+  const existingFpCounts = new Map<string, number>();
+  for (const item of existing) {
+    const fp = getEntryFingerprint(item);
+    existingFpCounts.set(fp, (existingFpCounts.get(fp) ?? 0) + 1);
+  }
+
+  const seenIncomingCounts = new Map<string, number>();
+  const freshEntries: TradingEntry[] = [];
+  let skippedDuplicates = 0;
+
+  for (const item of incoming) {
+    if (seenIds.has(item.id)) {
+      skippedDuplicates += 1;
+      continue;
+    }
+
+    const fp = getEntryFingerprint(item);
+    const seenCount = seenIncomingCounts.get(fp) ?? 0;
+    const existingCount = existingFpCounts.get(fp) ?? 0;
+    seenIncomingCounts.set(fp, seenCount + 1);
+
+    if (seenCount < existingCount) {
+      skippedDuplicates += 1;
+      continue;
+    }
+
+    seenIds.add(item.id);
+    freshEntries.push(item);
+  }
+
+  return { freshEntries, skippedDuplicates };
+}
+
