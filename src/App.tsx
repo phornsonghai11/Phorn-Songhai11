@@ -1241,13 +1241,56 @@ export default function App() {
     }
   };
 
+  const handleDeleteEntriesBatch = async (ids: string[]) => {
+    if (ids.length === 0) return;
+    const idSet = new Set(ids);
+    setEntries((prev) => prev.filter((e) => !idSet.has(e.id)));
+    for (const id of ids) {
+      deleteLocalScreenshot(id);
+      deleteLocalChecklist(id);
+    }
+
+    if (!user) {
+      markUnsyncedLocal(true);
+      return;
+    }
+
+    try {
+      for (let i = 0; i < ids.length; i += 400) {
+        const batch = writeBatch(db);
+        for (const id of ids.slice(i, i + 400)) {
+          batch.delete(doc(db, 'users', user.uid, 'entries', id));
+        }
+        await batch.commit();
+      }
+      setLastSyncedAt(new Date());
+    } catch (err) {
+      handleFirestoreError(err, OperationType.DELETE, `users/${user.uid}/entries`);
+    }
+  };
+
   const handleImportEntries = async (imported: TradingEntry[]) => {
-    const normalized = imported.map((item, idx) => ({
-      ...item,
-      id: sanitizeId(item.id || `imp-${Date.now()}-${idx}`, 'imp'),
-      accountId: activeAccountId,
-    }));
+    const existingIds = new Set(entries.map((e) => e.id));
+    const normalized: TradingEntry[] = [];
+    for (let idx = 0; idx < imported.length; idx++) {
+      const item = imported[idx];
+      const cleanId = sanitizeId(item.id || `imp-${Date.now()}-${idx}`, 'imp');
+      if (existingIds.has(cleanId)) continue;
+      existingIds.add(cleanId);
+      normalized.push({
+        ...item,
+        id: cleanId,
+        accountId: activeAccountId,
+      });
+    }
+    if (normalized.length === 0) return;
+
     setEntries((prev) => [...normalized, ...prev]);
+
+    // Ensure imported historical trades (e.g. from older months) are immediately visible
+    if (filterEntriesByTime(normalized, timeFilter).length < normalized.length) {
+      setTimeFilter(TimeFilter.ALL);
+    }
 
     if (!user) {
       markUnsyncedLocal(true);
@@ -2608,6 +2651,7 @@ export default function App() {
               onUpdateEntry={handleUpdateEntry}
               onEditEntry={handleOpenEditModal}
               onDeleteEntry={handleDeleteEntry}
+              onDeleteEntriesBatch={handleDeleteEntriesBatch}
               onQuickAddRow={handleQuickAddExcelRow}
               onImportEntries={handleImportEntries}
             />

@@ -127,15 +127,52 @@ const TRADE_ANCHOR_RE =
 const BALANCE_ANCHOR_RE = /^(balance|deposit|withdrawal)\b(?![\s]*:)/i;
 const DATE_TIME_RE =
   /(\d{4})[.\-/](\d{1,2})[.\-/](\d{1,2})(?:[T\s]+(\d{1,2}):(\d{2})(?::\d{2})?)?/;
-const PRICE_RANGE_RE =
-  /(\d{2,5}[.,]\d{1,3})\s*(?:->|→|=>|»|to|\s-\s|-)\s*(\d{2,5}[.,]\d{1,3})/;
+const PRICE_ARROW_RE =
+  /(\d{1,5}[.,]\d{1,5})\s*(?:->|→|=>|»|›|>|~|=|to|\s[-–—]\s|[-–—])\s*(\d{1,5}[.,]\d{1,5})/;
+const PRICE_LOOSE_PAIR_RE =
+  /(?<![+-])(\d{2,5}[.,]\d{1,5})\s+(?:[^0-9+\-\s]{1,3}\s+)?(?<![+-])(\d{2,5}[.,]\d{1,5})/;
 
-function extractTrailingMoneyValues(line: string): number[] {
-  // Remove date/time and price arrows first so we don't confuse prices/dates with P&L
-  const cleaned = line
+function extractEntryExitPrices(blockLines: string[]): {
+  entryPrice: number;
+  exitPrice: number;
+  matchedSlice: string;
+} {
+  for (const ln of blockLines) {
+    if (SUMMARY_LINE_RE.test(ln)) continue;
+    if (/^(s\s*\/\s*l|t\s*\/\s*p|sl|tp|comm|swap|id|order)/i.test(ln)) continue;
+
+    const withoutDt = ln.replace(DATE_TIME_RE, ' ');
+    const arrowMatch = withoutDt.match(PRICE_ARROW_RE);
+    if (arrowMatch) {
+      const p1 = Number(normalizeNumberToken(arrowMatch[1]).toFixed(5));
+      const p2 = Number(normalizeNumberToken(arrowMatch[2]).toFixed(5));
+      if (p1 > 0 && p2 > 0 && Math.abs(p1 - p2) / Math.max(p1, p2) < 0.25) {
+        return { entryPrice: p1, exitPrice: p2, matchedSlice: arrowMatch[0] };
+      }
+    }
+
+    const withoutAnchor = withoutDt.replace(TRADE_ANCHOR_RE, ' ');
+    const looseMatch = withoutAnchor.match(PRICE_LOOSE_PAIR_RE);
+    if (looseMatch) {
+      const p1 = Number(normalizeNumberToken(looseMatch[1]).toFixed(5));
+      const p2 = Number(normalizeNumberToken(looseMatch[2]).toFixed(5));
+      if (p1 > 0 && p2 > 0 && Math.abs(p1 - p2) / Math.max(p1, p2) < 0.15) {
+        return { entryPrice: p1, exitPrice: p2, matchedSlice: looseMatch[0] };
+      }
+    }
+  }
+  return { entryPrice: 0, exitPrice: 0, matchedSlice: '' };
+}
+
+function extractTrailingMoneyValues(line: string, priceSliceToStrip = ''): number[] {
+  // Remove date/time, price range, and trade anchor first so we don't confuse prices/dates with P&L
+  let cleaned = line
     .replace(DATE_TIME_RE, ' ')
-    .replace(PRICE_RANGE_RE, ' ')
+    .replace(PRICE_ARROW_RE, ' ')
     .replace(TRADE_ANCHOR_RE, ' ');
+  if (priceSliceToStrip) {
+    cleaned = cleaned.replace(priceSliceToStrip, ' ');
+  }
 
   const matches = cleaned.match(/[+-−–]?\s*\d{1,3}(?:[ \u00A0]\d{3})*(?:[.,]\d{2})|[+-−–]?\s*\d+[.,]\d{2}/g);
   if (!matches) return [];
@@ -260,19 +297,17 @@ function parseOCRTextToResults(
       anchor[2].toLowerCase() === 'buy' ? TradeDirection.BUY : TradeDirection.SELL;
     const lotSize = Math.max(0, normalizeNumberToken(anchor[3]));
 
-    const priceMatch = joined.match(PRICE_RANGE_RE);
-    const entryPrice = priceMatch ? normalizeNumberToken(priceMatch[1]) : 0;
-    const exitPrice = priceMatch ? normalizeNumberToken(priceMatch[2]) : 0;
+    const { entryPrice, exitPrice, matchedSlice } = extractEntryExitPrices(block.lines);
 
     // Commission & swap if expanded in screenshot
     let commission = 0;
     let swap = 0;
     for (const ln of block.lines) {
       if (/comm/i.test(ln)) {
-        const vals = extractTrailingMoneyValues(ln);
+        const vals = extractTrailingMoneyValues(ln, matchedSlice);
         if (vals.length > 0) commission = vals[vals.length - 1];
       } else if (/swap/i.test(ln)) {
-        const vals = extractTrailingMoneyValues(ln);
+        const vals = extractTrailingMoneyValues(ln, matchedSlice);
         if (vals.length > 0) swap = vals[vals.length - 1];
       }
     }
@@ -281,7 +316,7 @@ function parseOCRTextToResults(
     const profitCandidates: number[] = [];
     for (const ln of block.lines) {
       if (/^(s\s*\/\s*l|t\s*\/\s*p|sl|tp|comm|swap|id|order)/i.test(ln)) continue;
-      const vals = extractTrailingMoneyValues(ln);
+      const vals = extractTrailingMoneyValues(ln, matchedSlice);
       for (const v of vals) {
         profitCandidates.push(v);
       }

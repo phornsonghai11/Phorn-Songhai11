@@ -10,6 +10,7 @@ import {
   Loader2,
   Pencil,
   Plus,
+  RotateCcw,
   Search,
   Trash2,
   Upload,
@@ -57,9 +58,88 @@ interface ExcelSheetViewProps {
   onUpdateEntry: (id: string, patch: Partial<TradingEntry>) => void;
   onEditEntry: (entry: TradingEntry) => void;
   onDeleteEntry: (id: string) => void;
+  onDeleteEntriesBatch?: (ids: string[]) => void;
   onQuickAddRow: () => void;
   onImportEntries: (imported: TradingEntry[]) => void;
 }
+
+interface ScannedImportSummary {
+  entries: TradingEntry[];
+  skippedDuplicates: number;
+  otherSkippedCount: number;
+}
+
+const formatPriceLabel = (price?: number): string => {
+  if (typeof price !== 'number' || !Number.isFinite(price) || price <= 0) return '';
+  return price >= 50 ? price.toFixed(2) : Number(price.toFixed(5)).toString();
+};
+
+const PriceCellInput: React.FC<{
+  value?: number;
+  disabled?: boolean;
+  onChange: (value?: number) => void;
+}> = ({ value, disabled = false, onChange }) => {
+  const [draft, setDraft] = React.useState<string>(() => formatPriceLabel(value));
+  const [focused, setFocused] = React.useState(false);
+
+  React.useEffect(() => {
+    if (!focused) {
+      setDraft(formatPriceLabel(value));
+    }
+  }, [value, focused]);
+
+  if (disabled) {
+    return <span className="block px-2 text-right text-slate-300">-</span>;
+  }
+
+  return (
+    <input
+      type="number"
+      step="any"
+      min={0}
+      value={draft}
+      placeholder="—"
+      onFocus={(e) => {
+        setFocused(true);
+        e.currentTarget.select();
+      }}
+      onChange={(e) => {
+        const raw = e.target.value;
+        setDraft(raw);
+        if (raw.trim() === '') {
+          onChange(undefined);
+          return;
+        }
+        const parsed = Number(raw);
+        if (Number.isFinite(parsed) && parsed > 0) {
+          onChange(parsed);
+        }
+      }}
+      onBlur={() => {
+        setFocused(false);
+        const raw = draft.trim();
+        if (!raw) {
+          setDraft('');
+          onChange(undefined);
+          return;
+        }
+        const parsed = Number(raw);
+        if (!Number.isFinite(parsed) || parsed <= 0) {
+          setDraft(formatPriceLabel(value));
+          return;
+        }
+        setDraft(formatPriceLabel(parsed));
+        if (parsed !== value) {
+          onChange(parsed);
+        }
+      }}
+      onKeyDown={(e) => {
+        if (e.key === 'Enter') e.currentTarget.blur();
+      }}
+      className="w-full px-1.5 py-1 rounded bg-transparent hover:bg-white focus:bg-white focus:outline-none focus:ring-1 focus:ring-indigo-500 text-right font-mono tabular-nums text-slate-700"
+    />
+  );
+};
 
 type SortKey = 'date' | 'net' | 'lotSize' | 'grossAmount';
 
@@ -74,6 +154,7 @@ export const ExcelSheetView: React.FC<ExcelSheetViewProps> = ({
   onUpdateEntry,
   onEditEntry,
   onDeleteEntry,
+  onDeleteEntriesBatch,
   onQuickAddRow,
   onImportEntries,
 }) => {
@@ -86,6 +167,7 @@ export const ExcelSheetView: React.FC<ExcelSheetViewProps> = ({
   const [isScanningPhoto, setIsScanningPhoto] = useState(false);
   const [scanProgress, setScanProgress] = useState<number>(0);
   const [mtPreview, setMtPreview] = useState<MTParseResult | null>(null);
+  const [lastScannedImport, setLastScannedImport] = useState<ScannedImportSummary | null>(null);
   const [includeOtherSymbols, setIncludeOtherSymbols] = useState(false);
   const [includeMtCashflow, setIncludeMtCashflow] = useState(true);
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -266,6 +348,7 @@ export const ExcelSheetView: React.FC<ExcelSheetViewProps> = ({
     setScanProgress(0);
     setImportMsg(null);
     setMtPreview(null);
+    setLastScannedImport(null);
     try {
       const result = await scanMTScreenshots(files, activeAccountId, setScanProgress);
       const totalFound =
@@ -282,9 +365,36 @@ export const ExcelSheetView: React.FC<ExcelSheetViewProps> = ({
         setTimeout(() => setImportMsg(null), 5500);
         return;
       }
-      setIncludeOtherSymbols(result.xauusdEntries.length === 0 && result.otherTradeEntries.length > 0);
-      setIncludeMtCashflow(result.cashflowEntries.length > 0);
-      setMtPreview(result);
+
+      const useOtherTrades =
+        result.xauusdEntries.length === 0 && result.otherTradeEntries.length > 0;
+      const candidates: TradingEntry[] = [
+        ...result.xauusdEntries,
+        ...(useOtherTrades ? result.otherTradeEntries : []),
+        ...result.cashflowEntries,
+      ];
+      const otherSkippedCount = useOtherTrades ? 0 : result.otherTradeEntries.length;
+
+      const existingIds = new Set(allEntries.map((item) => item.id));
+      const freshEntries = candidates.filter((item) => !existingIds.has(item.id));
+      const skippedDuplicates = candidates.length - freshEntries.length;
+
+      if (freshEntries.length > 0) {
+        onImportEntries(freshEntries);
+        setLastScannedImport({
+          entries: freshEntries,
+          skippedDuplicates,
+          otherSkippedCount,
+        });
+      } else {
+        setImportMsg(
+          t(
+            `កំណត់ត្រាទាំង ${candidates.length} ពីរូបភាពនេះមានរួចហើយក្នុងតារាង។`,
+            `All ${candidates.length} trades from this screenshot already exist in the table.`,
+          ),
+        );
+        setTimeout(() => setImportMsg(null), 5000);
+      }
     } catch (err) {
       const detail = err instanceof Error ? err.message : '';
       setImportMsg(
@@ -298,6 +408,26 @@ export const ExcelSheetView: React.FC<ExcelSheetViewProps> = ({
       setIsScanningPhoto(false);
       setScanProgress(0);
     }
+  };
+
+  const handleUndoScannedImport = () => {
+    if (!lastScannedImport) return;
+    const ids = lastScannedImport.entries.map((entry) => entry.id);
+    if (onDeleteEntriesBatch) {
+      onDeleteEntriesBatch(ids);
+    } else {
+      for (const id of ids) {
+        onDeleteEntry(id);
+      }
+    }
+    setLastScannedImport(null);
+    setImportMsg(
+      t(
+        `បានដកកំណត់ត្រាដែលទើបស្កេន ${ids.length} ជួរចេញវិញរួចរាល់។`,
+        `Undid auto-import of ${ids.length} scanned rows.`,
+      ),
+    );
+    setTimeout(() => setImportMsg(null), 4000);
   };
 
   const handleRemovePreviewRow = (entryId: string) => {
@@ -576,6 +706,94 @@ export const ExcelSheetView: React.FC<ExcelSheetViewProps> = ({
         </div>
       )}
 
+      {lastScannedImport && (
+        <div className="px-4 py-3.5 bg-emerald-50/90 border-b border-emerald-200 flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+          <div className="space-y-1.5">
+            <div className="flex flex-wrap items-center gap-2 text-xs font-bold text-emerald-950">
+              <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+              <span>
+                {t(
+                  `បានស្កេន និងបញ្ចូលក្នុងតារាង Auto រួចរាល់: ${lastScannedImport.entries.length} កំណត់ត្រា`,
+                  `Scanned & Auto-Imported ${lastScannedImport.entries.length} rows into the table`,
+                )}
+              </span>
+              {lastScannedImport.skippedDuplicates > 0 && (
+                <span className="px-2 py-0.5 rounded-md bg-white border border-emerald-200 text-slate-600 font-semibold">
+                  {t(
+                    `រំលងស្ទួន ${lastScannedImport.skippedDuplicates}`,
+                    `${lastScannedImport.skippedDuplicates} duplicate(s) skipped`,
+                  )}
+                </span>
+              )}
+              {lastScannedImport.otherSkippedCount > 0 && (
+                <span className="px-2 py-0.5 rounded-md bg-white border border-emerald-200 text-slate-600 font-semibold">
+                  {t(
+                    `រំលងគូផ្សេង ${lastScannedImport.otherSkippedCount}`,
+                    `${lastScannedImport.otherSkippedCount} non-gold skipped`,
+                  )}
+                </span>
+              )}
+            </div>
+
+            <div className="flex flex-wrap items-center gap-1.5">
+              {lastScannedImport.entries.slice(0, 10).map((row) => {
+                const net = getNetAmount(row);
+                const hasPrices =
+                  typeof row.entryPrice === 'number' &&
+                  row.entryPrice > 0 &&
+                  typeof row.exitPrice === 'number' &&
+                  row.exitPrice > 0;
+                return (
+                  <span
+                    key={row.id}
+                    className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-lg bg-white border border-emerald-200/90 text-[11px] font-mono text-slate-700"
+                  >
+                    <span>{row.date}</span>
+                    <span className="font-bold">
+                      {row.category === EntryCategory.TRADE
+                        ? `${row.direction} ${row.lotSize.toFixed(2)}`
+                        : row.category}
+                    </span>
+                    {hasPrices && (
+                      <span className="text-slate-500">
+                        ({formatPriceLabel(row.entryPrice)} → {formatPriceLabel(row.exitPrice)})
+                      </span>
+                    )}
+                    <span className={`font-bold ${net >= 0 ? 'text-emerald-600' : 'text-rose-600'}`}>
+                      {formatSignedPrimaryMoney(net, currency)}
+                    </span>
+                  </span>
+                );
+              })}
+              {lastScannedImport.entries.length > 10 && (
+                <span className="text-[11px] font-semibold text-emerald-800">
+                  +{lastScannedImport.entries.length - 10} {t('ទៀត', 'more')}
+                </span>
+              )}
+            </div>
+          </div>
+
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={handleUndoScannedImport}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-white border border-rose-300 hover:bg-rose-50 text-rose-700 text-xs font-semibold cursor-pointer"
+            >
+              <RotateCcw className="w-3.5 h-3.5" />
+              {t('មិនធ្វើវិញ (Undo)', 'Undo')}
+            </button>
+            <button
+              type="button"
+              onClick={() => setLastScannedImport(null)}
+              title={t('បិទ', 'Dismiss')}
+              className="p-1.5 rounded-xl bg-white border border-slate-200 hover:bg-slate-50 text-slate-500 cursor-pointer"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        </div>
+      )}
+
       {importMsg && (
         <div className="px-4 py-2 bg-indigo-50 border-b border-indigo-200 text-xs font-medium text-indigo-800">
           {importMsg}
@@ -645,6 +863,12 @@ export const ExcelSheetView: React.FC<ExcelSheetViewProps> = ({
                   <ArrowUpDown className="w-3 h-3" />
                 </button>
               </th>
+              <th className="py-2.5 px-2.5 border-r border-slate-200 text-right min-w-[96px]">
+                {t('តម្លៃទិញ/ចូល', 'Entry ($)')}
+              </th>
+              <th className="py-2.5 px-2.5 border-r border-slate-200 text-right min-w-[96px]">
+                {t('តម្លៃលក់/បិទ', 'Exit ($)')}
+              </th>
               <th className="py-2.5 px-2.5 border-r border-slate-200 text-right min-w-[92px]">
                 <button
                   onClick={() => toggleSort('grossAmount')}
@@ -683,7 +907,7 @@ export const ExcelSheetView: React.FC<ExcelSheetViewProps> = ({
           <tbody className="divide-y divide-slate-200">
             {rows.length === 0 ? (
               <tr>
-                <td colSpan={16} className="py-10 text-center text-slate-400">
+                <td colSpan={18} className="py-10 text-center text-slate-400">
                   {t(
                     'រកមិនឃើញទិន្នន័យត្រូវនឹងការស្វែងរកទេ។ ចុច "+ បន្ថែមជួរថ្មី" ដើម្បីកត់ត្រា។',
                     'No matching rows found. Click "+ Add Row" to create an entry.',
@@ -753,11 +977,21 @@ export const ExcelSheetView: React.FC<ExcelSheetViewProps> = ({
                       {isTrade ? (
                         <select
                           value={entry.direction}
-                          onChange={(e) =>
+                          onChange={(e) => {
+                            const nextDir = e.target.value as TradeDirection;
+                            const nextPips =
+                              entry.entryPrice && entry.exitPrice
+                                ? Math.round(
+                                    (nextDir === TradeDirection.BUY
+                                      ? entry.exitPrice - entry.entryPrice
+                                      : entry.entryPrice - entry.exitPrice) * 10,
+                                  )
+                                : entry.pips;
                             onUpdateEntry(entry.id, {
-                              direction: e.target.value as TradeDirection,
-                            })
-                          }
+                              direction: nextDir,
+                              pips: nextPips,
+                            });
+                          }}
                           className={`w-full px-1.5 py-1 rounded bg-transparent hover:bg-white focus:bg-white focus:outline-none focus:ring-1 focus:ring-indigo-500 font-bold ${
                             entry.direction === TradeDirection.BUY
                               ? 'text-emerald-700'
@@ -798,6 +1032,44 @@ export const ExcelSheetView: React.FC<ExcelSheetViewProps> = ({
                         disabled={!isTrade}
                         onChange={(val) => onUpdateEntry(entry.id, { lotSize: val })}
                         className="w-full px-1.5 py-1 rounded bg-transparent hover:bg-white focus:bg-white focus:outline-none focus:ring-1 focus:ring-indigo-500 text-right font-mono tabular-nums text-slate-800 disabled:opacity-40"
+                      />
+                    </td>
+
+                    {/* Entry Price */}
+                    <td className="p-1 border-r border-slate-200">
+                      <PriceCellInput
+                        value={entry.entryPrice}
+                        disabled={!isTrade}
+                        onChange={(nextEntry) => {
+                          const nextPips =
+                            nextEntry && entry.exitPrice
+                              ? Math.round(
+                                  (entry.direction === TradeDirection.BUY
+                                    ? entry.exitPrice - nextEntry
+                                    : nextEntry - entry.exitPrice) * 10,
+                                )
+                              : undefined;
+                          onUpdateEntry(entry.id, { entryPrice: nextEntry, pips: nextPips });
+                        }}
+                      />
+                    </td>
+
+                    {/* Exit Price */}
+                    <td className="p-1 border-r border-slate-200">
+                      <PriceCellInput
+                        value={entry.exitPrice}
+                        disabled={!isTrade}
+                        onChange={(nextExit) => {
+                          const nextPips =
+                            entry.entryPrice && nextExit
+                              ? Math.round(
+                                  (entry.direction === TradeDirection.BUY
+                                    ? nextExit - entry.entryPrice
+                                    : entry.entryPrice - nextExit) * 10,
+                                )
+                              : undefined;
+                          onUpdateEntry(entry.id, { exitPrice: nextExit, pips: nextPips });
+                        }}
                       />
                     </td>
 
@@ -989,6 +1261,9 @@ export const ExcelSheetView: React.FC<ExcelSheetViewProps> = ({
               </td>
               <td className="py-3 px-2.5 text-right font-mono tabular-nums text-xs">
                 {totals.lots.toFixed(2)}
+              </td>
+              <td colSpan={2} className="py-3 px-2.5 text-right font-mono tabular-nums text-xs text-slate-400">
+                —
               </td>
               <td className="py-3 px-2.5 text-right font-mono tabular-nums text-xs">
                 {formatSignedPrimaryMoney(totals.gross, currency)}
