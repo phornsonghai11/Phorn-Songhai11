@@ -1,4 +1,4 @@
-import { createWorker } from 'tesseract.js';
+import { PSM, createWorker } from 'tesseract.js';
 import {
   EntryCategory,
   TradeDirection,
@@ -6,7 +6,14 @@ import {
   TradingSession,
 } from '../types/trading';
 import { MTParseResult } from './mtImporter';
-import { getTodayISO } from './tradingMath';
+import { filterNonDuplicateEntries, getTodayISO } from './tradingMath';
+
+export interface MTPhotoScanResult extends MTParseResult {
+  imageIndexById: Record<string, number>;
+  warningsById: Record<string, string>;
+  overlapDuplicatesRemoved: number;
+  scannedFileCount: number;
+}
 
 function sanitizeId(raw: string, fallbackPrefix = 'mt'): string {
   const cleaned = String(raw || '').replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 110);
@@ -221,6 +228,8 @@ function parseVisualLinesToResults(
   otherTradeEntries: TradingEntry[];
   cashflowEntries: TradingEntry[];
   skippedRows: number;
+  warningsById: Record<string, string>;
+  imageIndexById: Record<string, number>;
 } {
   interface RawBlock {
     kind: 'TRADE' | 'BALANCE';
@@ -266,6 +275,8 @@ function parseVisualLinesToResults(
   const xauusdEntries: TradingEntry[] = [];
   const otherTradeEntries: TradingEntry[] = [];
   const cashflowEntries: TradingEntry[] = [];
+  const warningsById: Record<string, string> = {};
+  const imageIndexById: Record<string, number> = {};
   const seenIds = new Set<string>();
   let skippedRows = 0;
   const fallbackDate = getTodayISO();
@@ -313,6 +324,8 @@ function parseVisualLinesToResults(
       );
       if (seenIds.has(id)) return;
       seenIds.add(id);
+
+      imageIndexById[id] = imageIndex;
 
       cashflowEntries.push({
         id,
@@ -431,6 +444,23 @@ function parseVisualLinesToResults(
     const id = seenIds.has(baseId) ? `${baseId}-${imageIndex}-${idx}` : baseId;
     seenIds.add(id);
 
+    let warning = '';
+    if (lotSize <= 0) {
+      warning = 'Lot = 0';
+    } else if (entryPrice <= 0 || exitPrice <= 0) {
+      warning = 'ខ្វះតម្លៃចូល/បិទ';
+    } else if (gold) {
+      const diff =
+        direction === TradeDirection.BUY ? exitPrice - entryPrice : entryPrice - exitPrice;
+      const expectedUsd = diff * lotSize * 100;
+      const expectedCent = expectedUsd / 100;
+      const tolUsd = Math.max(12, Math.abs(expectedUsd) * 0.35);
+      const tolCent = Math.max(0.25, Math.abs(expectedCent) * 0.35);
+      if (Math.abs(profit - expectedUsd) > tolUsd && Math.abs(profit - expectedCent) > tolCent) {
+        warning = 'តម្លៃមិនស៊ីនឹង P&L';
+      }
+    }
+
     const entry: TradingEntry = {
       id,
       accountId: activeAccountId,
@@ -451,6 +481,11 @@ function parseVisualLinesToResults(
       chartUrl: '',
     };
 
+    if (warning) {
+      warningsById[id] = warning;
+    }
+    imageIndexById[id] = imageIndex;
+
     if (gold) {
       xauusdEntries.push(entry);
     } else {
@@ -458,7 +493,14 @@ function parseVisualLinesToResults(
     }
   });
 
-  return { xauusdEntries, otherTradeEntries, cashflowEntries, skippedRows };
+  return {
+    xauusdEntries,
+    otherTradeEntries,
+    cashflowEntries,
+    skippedRows,
+    warningsById,
+    imageIndexById,
+  };
 }
 
 interface RecognizedSymbolLike {
@@ -617,74 +659,115 @@ function extractVisualLinesFromRecognition(
   const pixels = ctx ? ctx.getImageData(0, 0, imageWidth, imageHeight).data : null;
   const visualLines: OCRVisualLine[] = [];
 
+  // Collect ALL words across all blocks and cluster strictly by horizontal yCenter so
+  // dense scrolled screenshots (which lack the top Summary divider) can NEVER split into
+  // separate left/right columns and scramble prices or P&L across rows.
+  const allBoundedWords: Array<{ word: RecognizedWordLike; yCenter: number; h: number }> = [];
   if (Array.isArray(data.blocks) && data.blocks.length > 0) {
     for (const block of data.blocks) {
       for (const para of block.paragraphs || []) {
         for (const line of para.lines || []) {
-          const lineText = String(line.text || '').trim();
-          if (!lineText) continue;
-
-          const rawWords = [...(line.words || [])]
-            .filter((w) => String(w.text || '').trim().length > 0)
-            .sort((a, b) => (a.bbox?.x0 ?? 0) - (b.bbox?.x0 ?? 0));
-
-          const lineWideWidths = rawWords
-            .flatMap((w) => w.symbols || [])
-            .filter((s) => /[02345689]/.test(String(s.text || '')) && s.bbox)
-            .map((s) => (s.bbox?.x1 ?? 0) - (s.bbox?.x0 ?? 0))
-            .filter((w) => w > 0)
-            .sort((a, b) => a - b);
-          const lineWideMedianW =
-            lineWideWidths.length > 0
-              ? lineWideWidths[Math.floor(lineWideWidths.length / 2)]
-              : 0;
-
-          const words = rawWords.map((w) => ({
-            bbox: w.bbox,
-            text: correctNumericWordOneSeven(w, lineWideMedianW, pixels, imageWidth, imageHeight),
-          }));
-
-          const correctedLineText =
-            words.length > 0 ? words.map((w) => w.text).join(' ') : lineText;
-
-          if (words.length > 0 && imageWidth > 0) {
-            const firstX0 = words[0].bbox?.x0 ?? 0;
-            if (firstX0 >= imageWidth * 0.58) {
-              visualLines.push({
-                text: correctedLineText,
-                leftText: '',
-                rightText: words.map((w) => w.text).join(' '),
-              });
-              continue;
-            }
-
-            let bestGapIdx = -1;
-            let bestGapWidth = imageWidth * 0.1;
-            for (let wi = 0; wi < words.length - 1; wi++) {
-              const curX1 = words[wi].bbox?.x1 ?? 0;
-              const nextX0 = words[wi + 1].bbox?.x0 ?? 0;
-              const gap = nextX0 - curX1;
-              if (nextX0 >= imageWidth * 0.48 && gap > bestGapWidth) {
-                bestGapWidth = gap;
-                bestGapIdx = wi;
-              }
-            }
-
-            if (bestGapIdx !== -1) {
-              const leftWords = words.slice(0, bestGapIdx + 1).map((w) => w.text);
-              const rightWords = words.slice(bestGapIdx + 1).map((w) => w.text);
-              visualLines.push({
-                text: correctedLineText,
-                leftText: leftWords.join(' '),
-                rightText: rightWords.join(' '),
-              });
-            } else {
-              visualLines.push({ text: correctedLineText, leftText: correctedLineText, rightText: '' });
-            }
-          } else {
-            visualLines.push({ text: correctedLineText, leftText: correctedLineText, rightText: '' });
+          for (const w of line.words || []) {
+            const wt = String(w.text || '').trim();
+            if (!wt || !w.bbox) continue;
+            allBoundedWords.push({
+              word: w,
+              yCenter: (w.bbox.y0 + w.bbox.y1) / 2,
+              h: Math.max(8, w.bbox.y1 - w.bbox.y0),
+            });
           }
         }
+      }
+    }
+  }
+
+  if (allBoundedWords.length > 0) {
+    allBoundedWords.sort((a, b) => a.yCenter - b.yCenter);
+
+    interface RowCluster {
+      items: Array<{ word: RecognizedWordLike; yCenter: number; h: number }>;
+      avgY: number;
+      avgH: number;
+    }
+    const rows: RowCluster[] = [];
+    for (const item of allBoundedWords) {
+      const lastRow = rows[rows.length - 1];
+      if (lastRow && Math.abs(item.yCenter - lastRow.avgY) <= Math.max(8, lastRow.avgH * 0.55)) {
+        const n = lastRow.items.length;
+        lastRow.avgY = (lastRow.avgY * n + item.yCenter) / (n + 1);
+        lastRow.avgH = (lastRow.avgH * n + item.h) / (n + 1);
+        lastRow.items.push(item);
+      } else {
+        rows.push({ items: [item], avgY: item.yCenter, avgH: item.h });
+      }
+    }
+
+    for (const row of rows) {
+      const rawWords = row.items
+        .map((it) => it.word)
+        .sort((a, b) => (a.bbox?.x0 ?? 0) - (b.bbox?.x0 ?? 0));
+
+      const lineWideWidths = rawWords
+        .flatMap((w) => w.symbols || [])
+        .filter((s) => /[02345689]/.test(String(s.text || '')) && s.bbox)
+        .map((s) => (s.bbox?.x1 ?? 0) - (s.bbox?.x0 ?? 0))
+        .filter((w) => w > 0)
+        .sort((a, b) => a - b);
+      const lineWideMedianW =
+        lineWideWidths.length > 0 ? lineWideWidths[Math.floor(lineWideWidths.length / 2)] : 0;
+
+      const words = rawWords.map((w) => ({
+        bbox: w.bbox,
+        text: correctNumericWordOneSeven(w, lineWideMedianW, pixels, imageWidth, imageHeight),
+      }));
+
+      const correctedLineText = words.map((w) => w.text).join(' ');
+      if (!correctedLineText) continue;
+
+      if (imageWidth > 0) {
+        const firstX0 = words[0].bbox?.x0 ?? 0;
+        if (firstX0 >= imageWidth * 0.58) {
+          visualLines.push({
+            text: correctedLineText,
+            leftText: '',
+            rightText: correctedLineText,
+          });
+          continue;
+        }
+
+        let bestGapIdx = -1;
+        let bestGapWidth = imageWidth * 0.1;
+        for (let wi = 0; wi < words.length - 1; wi++) {
+          const curX1 = words[wi].bbox?.x1 ?? 0;
+          const nextX0 = words[wi + 1].bbox?.x0 ?? 0;
+          const gap = nextX0 - curX1;
+          if (nextX0 >= imageWidth * 0.48 && gap > bestGapWidth) {
+            bestGapWidth = gap;
+            bestGapIdx = wi;
+          }
+        }
+
+        if (bestGapIdx !== -1) {
+          const leftWords = words.slice(0, bestGapIdx + 1).map((w) => w.text);
+          const rightWords = words.slice(bestGapIdx + 1).map((w) => w.text);
+          visualLines.push({
+            text: correctedLineText,
+            leftText: leftWords.join(' '),
+            rightText: rightWords.join(' '),
+          });
+        } else {
+          visualLines.push({
+            text: correctedLineText,
+            leftText: correctedLineText,
+            rightText: '',
+          });
+        }
+      } else {
+        visualLines.push({
+          text: correctedLineText,
+          leftText: correctedLineText,
+          rightText: '',
+        });
       }
     }
   }
@@ -705,40 +788,67 @@ export async function scanMTScreenshots(
   files: File[],
   activeAccountId: string,
   onProgress?: (percent: number) => void,
-): Promise<MTParseResult> {
-  const selected = files.slice(0, 5);
+): Promise<MTPhotoScanResult> {
+  const selected = files.slice(0, 8);
   if (selected.length === 0) {
     throw new Error('No screenshot selected');
   }
 
-  onProgress?.(5);
+  onProgress?.(4);
 
+  let currentFileIdx = 0;
   const worker = await createWorker('eng', 1, {
     logger: (m) => {
       if (m.status === 'recognizing text' && typeof m.progress === 'number') {
-        onProgress?.(Math.min(95, Math.max(10, Math.round(m.progress * 90))));
+        const overall = ((currentFileIdx + m.progress) / selected.length) * 92 + 5;
+        onProgress?.(Math.min(97, Math.max(5, Math.round(overall))));
       }
     },
   });
 
   try {
-    await worker.setParameters({ user_defined_dpi: '300' });
+    await worker.setParameters({
+      user_defined_dpi: '300',
+      tessedit_pageseg_mode: PSM.SINGLE_BLOCK,
+    });
 
     const allXauusd: TradingEntry[] = [];
     const allOther: TradingEntry[] = [];
     const allCashflow: TradingEntry[] = [];
+    const warningsById: Record<string, string> = {};
+    const imageIndexById: Record<string, number> = {};
     let totalSkipped = 0;
+    let overlapDuplicatesRemoved = 0;
 
     for (let i = 0; i < selected.length; i++) {
+      currentFileIdx = i;
       const canvas = await preprocessScreenshotForOCR(selected[i]);
-      const { data } = await worker.recognize(canvas, {}, { blocks: true, text: true });
-      const visualLines = extractVisualLinesFromRecognition(data, canvas);
-      const parsed = parseVisualLinesToResults(visualLines, activeAccountId, i);
-      allXauusd.push(...parsed.xauusdEntries);
-      allOther.push(...parsed.otherTradeEntries);
-      allCashflow.push(...parsed.cashflowEntries);
-      totalSkipped += parsed.skippedRows;
-      onProgress?.(Math.min(98, Math.round(((i + 1) / selected.length) * 95)));
+      try {
+        const { data } = await worker.recognize(canvas, {}, { blocks: true, text: true });
+        const visualLines = extractVisualLinesFromRecognition(data, canvas);
+        const parsed = parseVisualLinesToResults(visualLines, activeAccountId, i);
+
+        // Deduplicate overlapping rows across consecutive scrolled screenshots
+        const xauDedup = filterNonDuplicateEntries(allXauusd, parsed.xauusdEntries);
+        const othDedup = filterNonDuplicateEntries(allOther, parsed.otherTradeEntries);
+        const cfDedup = filterNonDuplicateEntries(allCashflow, parsed.cashflowEntries);
+
+        allXauusd.push(...xauDedup.freshEntries);
+        allOther.push(...othDedup.freshEntries);
+        allCashflow.push(...cfDedup.freshEntries);
+        overlapDuplicatesRemoved +=
+          xauDedup.skippedDuplicates + othDedup.skippedDuplicates + cfDedup.skippedDuplicates;
+        totalSkipped += parsed.skippedRows;
+
+        Object.assign(warningsById, parsed.warningsById);
+        Object.assign(imageIndexById, parsed.imageIndexById);
+      } finally {
+        // Release canvas backing buffer immediately to prevent mobile Chrome RAM exhaustion on >2 images
+        canvas.width = 0;
+        canvas.height = 0;
+      }
+
+      onProgress?.(Math.min(98, Math.round(((i + 1) / selected.length) * 94 + 4)));
     }
 
     onProgress?.(100);
@@ -748,6 +858,10 @@ export async function scanMTScreenshots(
       otherTradeEntries: allOther,
       cashflowEntries: allCashflow,
       skippedRows: totalSkipped,
+      warningsById,
+      imageIndexById,
+      overlapDuplicatesRemoved,
+      scannedFileCount: selected.length,
     };
   } finally {
     await worker.terminate();

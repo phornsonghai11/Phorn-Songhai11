@@ -1,5 +1,6 @@
 import React, { useMemo, useRef, useState } from 'react';
 import {
+  AlertTriangle,
   ArrowUpDown,
   Camera,
   CheckCircle2,
@@ -68,6 +69,48 @@ interface ScannedImportSummary {
   entries: TradingEntry[];
   skippedDuplicates: number;
   otherSkippedCount: number;
+}
+
+interface ScanReviewState {
+  rows: TradingEntry[];
+  imageIndexById: Record<string, number>;
+  warningsById: Record<string, string>;
+  skippedDuplicates: number;
+  otherSkippedCount: number;
+  scannedFileCount: number;
+}
+
+function recomputeScanRowWarning(entry: TradingEntry): string | undefined {
+  if (entry.category !== EntryCategory.TRADE) return undefined;
+  if (!Number.isFinite(entry.lotSize) || entry.lotSize <= 0) return 'Lot = 0';
+  if (
+    typeof entry.entryPrice !== 'number' ||
+    entry.entryPrice <= 0 ||
+    typeof entry.exitPrice !== 'number' ||
+    entry.exitPrice <= 0
+  ) {
+    return 'ខ្វះតម្លៃទិញ/លក់';
+  }
+  const upperNote = (entry.note || '').toUpperCase();
+  const isGold =
+    upperNote.includes('XAU') || upperNote.includes('GOLD') || entry.setup === 'MT5 Photo Import';
+  if (!isGold) return undefined;
+
+  const diff =
+    entry.direction === TradeDirection.BUY
+      ? entry.exitPrice - entry.entryPrice
+      : entry.entryPrice - entry.exitPrice;
+  const expectedUsd = diff * entry.lotSize * 100;
+  const expectedCent = expectedUsd / 100;
+  const tolUsd = Math.max(12, Math.abs(expectedUsd) * 0.35);
+  const tolCent = Math.max(0.25, Math.abs(expectedCent) * 0.35);
+  if (
+    Math.abs(entry.grossAmount - expectedUsd) > tolUsd &&
+    Math.abs(entry.grossAmount - expectedCent) > tolCent
+  ) {
+    return 'តម្លៃមិនស៊ីនឹង P&L';
+  }
+  return undefined;
 }
 
 const formatPriceLabel = (price?: number): string => {
@@ -168,7 +211,9 @@ export const ExcelSheetView: React.FC<ExcelSheetViewProps> = ({
   const [isScanningPhoto, setIsScanningPhoto] = useState(false);
   const [scanProgress, setScanProgress] = useState<number>(0);
   const [mtPreview, setMtPreview] = useState<MTParseResult | null>(null);
+  const [scanReview, setScanReview] = useState<ScanReviewState | null>(null);
   const [lastScannedImport, setLastScannedImport] = useState<ScannedImportSummary | null>(null);
+  const [selectedRowIds, setSelectedRowIds] = useState<Set<string>>(() => new Set());
   const [includeOtherSymbols, setIncludeOtherSymbols] = useState(false);
   const [includeMtCashflow, setIncludeMtCashflow] = useState(true);
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -236,6 +281,54 @@ export const ExcelSheetView: React.FC<ExcelSheetViewProps> = ({
       setSortKey(key);
       setSortAsc(false);
     }
+  };
+
+  const selectedVisibleIds = useMemo(
+    () => rows.filter((r) => selectedRowIds.has(r.id)).map((r) => r.id),
+    [rows, selectedRowIds],
+  );
+  const allVisibleSelected = rows.length > 0 && selectedVisibleIds.length === rows.length;
+
+  const toggleSelectAllVisible = () => {
+    setSelectedRowIds((prev) => {
+      const next = new Set(prev);
+      if (allVisibleSelected) {
+        for (const r of rows) next.delete(r.id);
+      } else {
+        for (const r of rows) next.add(r.id);
+      }
+      return next;
+    });
+  };
+
+  const toggleSelectRow = (id: string) => {
+    setSelectedRowIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
+
+  const handleDeleteSelectedRows = () => {
+    if (selectedVisibleIds.length === 0) return;
+    const count = selectedVisibleIds.length;
+    if (onDeleteEntriesBatch) {
+      onDeleteEntriesBatch(selectedVisibleIds);
+    } else {
+      for (const id of selectedVisibleIds) {
+        onDeleteEntry(id);
+      }
+    }
+    setSelectedRowIds((prev) => {
+      const next = new Set(prev);
+      for (const id of selectedVisibleIds) next.delete(id);
+      return next;
+    });
+    setImportMsg(
+      t(`បានលុប ${count} ជួរដែលបានជ្រើសរើសរួចរាល់។`, `Deleted ${count} selected row(s).`),
+    );
+    setTimeout(() => setImportMsg(null), 4000);
   };
 
   const handleFileImport = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -385,6 +478,7 @@ export const ExcelSheetView: React.FC<ExcelSheetViewProps> = ({
     setScanProgress(0);
     setImportMsg(null);
     setMtPreview(null);
+    setScanReview(null);
     setLastScannedImport(null);
     try {
       const result = await scanMTScreenshots(files, activeAccountId, setScanProgress);
@@ -413,13 +507,16 @@ export const ExcelSheetView: React.FC<ExcelSheetViewProps> = ({
       const otherSkippedCount = useOtherTrades ? 0 : result.otherTradeEntries.length;
 
       const { freshEntries, skippedDuplicates } = filterNonDuplicateEntries(allEntries, candidates);
+      const totalDuplicatesSkipped = result.overlapDuplicatesRemoved + skippedDuplicates;
 
       if (freshEntries.length > 0) {
-        onImportEntries(freshEntries);
-        setLastScannedImport({
-          entries: freshEntries,
-          skippedDuplicates,
+        setScanReview({
+          rows: freshEntries,
+          imageIndexById: result.imageIndexById,
+          warningsById: result.warningsById,
+          skippedDuplicates: totalDuplicatesSkipped,
           otherSkippedCount,
+          scannedFileCount: result.scannedFileCount,
         });
       } else {
         setImportMsg(
@@ -443,6 +540,73 @@ export const ExcelSheetView: React.FC<ExcelSheetViewProps> = ({
       setIsScanningPhoto(false);
       setScanProgress(0);
     }
+  };
+
+  const handleUpdateReviewRow = (entryId: string, patch: Partial<TradingEntry>) => {
+    setScanReview((prev) => {
+      if (!prev) return null;
+      const nextWarnings = { ...prev.warningsById };
+      const nextRows = prev.rows.map((row) => {
+        if (row.id !== entryId) return row;
+        const updated: TradingEntry = { ...row, ...patch };
+        if (
+          updated.category === EntryCategory.TRADE &&
+          typeof updated.entryPrice === 'number' &&
+          updated.entryPrice > 0 &&
+          typeof updated.exitPrice === 'number' &&
+          updated.exitPrice > 0
+        ) {
+          updated.pips = Math.round(
+            (updated.direction === TradeDirection.BUY
+              ? updated.exitPrice - updated.entryPrice
+              : updated.entryPrice - updated.exitPrice) * 10,
+          );
+        }
+        const warn = recomputeScanRowWarning(updated);
+        if (warn) nextWarnings[entryId] = warn;
+        else delete nextWarnings[entryId];
+        return updated;
+      });
+      return { ...prev, rows: nextRows, warningsById: nextWarnings };
+    });
+  };
+
+  const handleRemoveReviewRow = (entryId: string) => {
+    setScanReview((prev) => {
+      if (!prev) return null;
+      const nextRows = prev.rows.filter((r) => r.id !== entryId);
+      if (nextRows.length === 0) return null;
+      const nextWarnings = { ...prev.warningsById };
+      delete nextWarnings[entryId];
+      return { ...prev, rows: nextRows, warningsById: nextWarnings };
+    });
+  };
+
+  const handleConfirmScanReview = () => {
+    if (!scanReview || scanReview.rows.length === 0) return;
+    const { freshEntries, skippedDuplicates } = filterNonDuplicateEntries(
+      allEntries,
+      scanReview.rows,
+    );
+    const totalDupSkipped = scanReview.skippedDuplicates + skippedDuplicates;
+
+    if (freshEntries.length > 0) {
+      onImportEntries(freshEntries);
+      setLastScannedImport({
+        entries: freshEntries,
+        skippedDuplicates: totalDupSkipped,
+        otherSkippedCount: scanReview.otherSkippedCount,
+      });
+    } else {
+      setImportMsg(
+        t(
+          'កំណត់ត្រាទាំងអស់មានរួចហើយក្នុងតារាង (បានបិទទិន្នន័យស្ទួន)។',
+          'All reviewed rows already exist in this account (duplicates blocked).',
+        ),
+      );
+      setTimeout(() => setImportMsg(null), 5000);
+    }
+    setScanReview(null);
   };
 
   const handleUndoScannedImport = () => {
@@ -559,7 +723,7 @@ export const ExcelSheetView: React.FC<ExcelSheetViewProps> = ({
           <button
             onClick={() => mtPhotoInputRef.current?.click()}
             disabled={isScanningPhoto}
-            title={t('ថតឬជ្រើសរូប Screenshot MT4/MT5 លើទូរស័ព្ទ (រហូតដល់ 5 រូប)', 'Upload up to 5 MT4/MT5 History screenshots')}
+            title={t('ថតឬជ្រើសរូប Screenshot MT4/MT5 លើទូរស័ព្ទ (រហូតដល់ 8 រូប)', 'Upload up to 8 MT4/MT5 History screenshots')}
             className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-semibold text-white bg-gradient-to-r from-amber-500 to-orange-600 hover:opacity-95 transition-opacity whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-60 shadow-xs"
           >
             {isScanningPhoto ? (
@@ -739,6 +903,217 @@ export const ExcelSheetView: React.FC<ExcelSheetViewProps> = ({
         </div>
       )}
 
+      {scanReview && (
+        <div className="px-4 py-3.5 bg-amber-50/90 border-b border-amber-200 space-y-3">
+          <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+            <div className="space-y-1">
+              <div className="flex flex-wrap items-center gap-2 text-xs font-bold text-amber-950">
+                <Camera className="w-4 h-4 text-amber-600 shrink-0" />
+                <span>
+                  {t(
+                    `ពិនិត្យលទ្ធផលស្កេន (${scanReview.scannedFileCount} រូប) · រកឃើញ ${scanReview.rows.length} ជួរ`,
+                    `Review Scanned Trades (${scanReview.scannedFileCount} photo(s)) · ${scanReview.rows.length} rows`,
+                  )}
+                </span>
+                {scanReview.skippedDuplicates > 0 && (
+                  <span className="px-2 py-0.5 rounded-md bg-white border border-amber-200 text-slate-600 font-semibold">
+                    {t(
+                      `បិទស្ទួន ${scanReview.skippedDuplicates}`,
+                      `${scanReview.skippedDuplicates} duplicate(s) blocked`,
+                    )}
+                  </span>
+                )}
+                {Object.keys(scanReview.warningsById).length > 0 && (
+                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-rose-100 border border-rose-300 text-rose-800 font-semibold">
+                    <AlertTriangle className="w-3 h-3" />
+                    {t(
+                      `សូមផ្ទៀងផ្ទាត់ ${Object.keys(scanReview.warningsById).length} ជួរ`,
+                      `Check ${Object.keys(scanReview.warningsById).length} flagged row(s)`,
+                    )}
+                  </span>
+                )}
+              </div>
+              <p className="text-[11px] text-amber-900/85">
+                {t(
+                  'អ្នកអាចកែថ្ងៃ, Lot, តម្លៃទិញ/លក់ ឬចំណេញ/ខាត ផ្ទាល់ក្នុងតារាងខាងក្រោម មុនពេលចុចបញ្ចូលក្នុងតារាងធំ។',
+                  'Edit date, Lot, Entry/Exit price, or P&L directly below before saving to your journal.',
+                )}
+              </p>
+            </div>
+
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={handleConfirmScanReview}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold cursor-pointer shadow-xs"
+              >
+                <CheckCircle2 className="w-3.5 h-3.5" />
+                {t(
+                  `បញ្ចូលក្នុងតារាងទាំងអស់ (${scanReview.rows.length})`,
+                  `Save All (${scanReview.rows.length})`,
+                )}
+              </button>
+              <button
+                type="button"
+                onClick={() => setScanReview(null)}
+                className="inline-flex items-center gap-1 px-3 py-2 rounded-xl bg-white border border-slate-300 hover:bg-slate-50 text-slate-600 text-xs font-semibold cursor-pointer"
+              >
+                <X className="w-3.5 h-3.5" />
+                {t('បោះបង់', 'Cancel')}
+              </button>
+            </div>
+          </div>
+
+          <div className="overflow-x-auto max-h-[360px] rounded-xl border border-amber-200/90 bg-white">
+            <table className="w-full text-left border-collapse text-xs">
+              <thead className="sticky top-0 z-10 bg-amber-100/80 border-b border-amber-200 text-amber-950 font-semibold">
+                <tr>
+                  <th className="py-2 px-2.5 border-r border-amber-200/70 whitespace-nowrap">
+                    {t('រូប', 'Photo')}
+                  </th>
+                  <th className="py-2 px-2.5 border-r border-amber-200/70 min-w-[122px]">
+                    {t('ថ្ងៃ', 'Date')}
+                  </th>
+                  <th className="py-2 px-2.5 border-r border-amber-200/70 min-w-[82px]">
+                    {t('ទិសដៅ', 'Side')}
+                  </th>
+                  <th className="py-2 px-2.5 border-r border-amber-200/70 text-right min-w-[74px]">
+                    Lot
+                  </th>
+                  <th className="py-2 px-2.5 border-r border-amber-200/70 text-right min-w-[92px]">
+                    {t('តម្លៃទិញ/ចូល', 'Entry ($)')}
+                  </th>
+                  <th className="py-2 px-2.5 border-r border-amber-200/70 text-right min-w-[92px]">
+                    {t('តម្លៃលក់/បិទ', 'Exit ($)')}
+                  </th>
+                  <th className="py-2 px-2.5 border-r border-amber-200/70 text-right min-w-[94px]">
+                    {t('ដុល / P&L ($)', 'Gross ($)')}
+                  </th>
+                  <th className="py-2 px-2.5 border-r border-amber-200/70 min-w-[110px]">
+                    {t('ពិនិត្យ', 'Check')}
+                  </th>
+                  <th className="py-2 px-2 text-center w-12">{t('លុប', 'Del')}</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-200">
+                {scanReview.rows.map((row) => {
+                  const isTradeRow = row.category === EntryCategory.TRADE;
+                  const imgNum = (scanReview.imageIndexById[row.id] ?? 0) + 1;
+                  const warn = scanReview.warningsById[row.id];
+                  return (
+                    <tr
+                      key={row.id}
+                      className={warn ? 'bg-rose-50/60 hover:bg-rose-50' : 'hover:bg-slate-50'}
+                    >
+                      <td className="py-1.5 px-2.5 border-r border-slate-200 whitespace-nowrap">
+                        <span className="inline-flex items-center px-1.5 py-0.5 rounded bg-slate-100 text-slate-700 font-mono text-[11px] font-semibold">
+                          #{imgNum}
+                        </span>
+                      </td>
+                      <td className="p-1 border-r border-slate-200">
+                        <input
+                          type="date"
+                          value={row.date}
+                          onChange={(e) => handleUpdateReviewRow(row.id, { date: e.target.value })}
+                          className="w-full px-1.5 py-1 rounded bg-transparent hover:bg-white focus:bg-white focus:outline-none focus:ring-1 focus:ring-amber-500 font-mono tabular-nums text-slate-800"
+                        />
+                      </td>
+                      <td className="p-1 border-r border-slate-200">
+                        {isTradeRow ? (
+                          <select
+                            value={row.direction}
+                            onChange={(e) =>
+                              handleUpdateReviewRow(row.id, {
+                                direction: e.target.value as TradeDirection,
+                              })
+                            }
+                            className={`w-full px-1.5 py-1 rounded bg-transparent hover:bg-white focus:bg-white focus:outline-none focus:ring-1 focus:ring-amber-500 font-bold ${
+                              row.direction === TradeDirection.BUY
+                                ? 'text-emerald-700'
+                                : 'text-rose-700'
+                            }`}
+                          >
+                            <option value={TradeDirection.BUY}>BUY</option>
+                            <option value={TradeDirection.SELL}>SELL</option>
+                          </select>
+                        ) : (
+                          <span className="inline-block px-2 py-1 text-[11px] font-semibold text-indigo-700">
+                            {row.category === EntryCategory.DEPOSIT
+                              ? t('ដាក់ប្រាក់', 'Deposit')
+                              : t('ដកប្រាក់', 'Withdraw')}
+                          </span>
+                        )}
+                      </td>
+                      <td className="p-1 border-r border-slate-200">
+                        <NumberInput
+                          step="0.01"
+                          min={0}
+                          value={row.lotSize}
+                          disabled={!isTradeRow}
+                          onChange={(val) => handleUpdateReviewRow(row.id, { lotSize: val })}
+                          className="w-full px-1.5 py-1 rounded bg-transparent hover:bg-white focus:bg-white focus:outline-none focus:ring-1 focus:ring-amber-500 text-right font-mono tabular-nums text-slate-800 disabled:opacity-40"
+                        />
+                      </td>
+                      <td className="p-1 border-r border-slate-200">
+                        <PriceCellInput
+                          value={row.entryPrice}
+                          disabled={!isTradeRow}
+                          onChange={(nextEntry) =>
+                            handleUpdateReviewRow(row.id, { entryPrice: nextEntry })
+                          }
+                        />
+                      </td>
+                      <td className="p-1 border-r border-slate-200">
+                        <PriceCellInput
+                          value={row.exitPrice}
+                          disabled={!isTradeRow}
+                          onChange={(nextExit) =>
+                            handleUpdateReviewRow(row.id, { exitPrice: nextExit })
+                          }
+                        />
+                      </td>
+                      <td className="p-1 border-r border-slate-200">
+                        <NumberInput
+                          step="any"
+                          value={row.grossAmount}
+                          onChange={(val) => handleUpdateReviewRow(row.id, { grossAmount: val })}
+                          className={`w-full px-1.5 py-1 rounded bg-transparent hover:bg-white focus:bg-white focus:outline-none focus:ring-1 focus:ring-amber-500 text-right font-mono tabular-nums font-bold ${
+                            row.grossAmount >= 0 ? 'text-emerald-700' : 'text-rose-700'
+                          }`}
+                        />
+                      </td>
+                      <td className="py-1.5 px-2.5 border-r border-slate-200 whitespace-nowrap">
+                        {warn ? (
+                          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-rose-100 text-rose-800 text-[11px] font-semibold">
+                            <AlertTriangle className="w-3 h-3 shrink-0" />
+                            {warn}
+                          </span>
+                        ) : (
+                          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-emerald-100 text-emerald-800 text-[11px] font-semibold">
+                            <CheckCircle2 className="w-3 h-3 shrink-0" />
+                            OK
+                          </span>
+                        )}
+                      </td>
+                      <td className="py-1.5 px-2 text-center">
+                        <button
+                          type="button"
+                          onClick={() => handleRemoveReviewRow(row.id)}
+                          title={t('ដកជួរនេះចេញ', 'Remove row')}
+                          className="p-1 rounded-lg text-slate-400 hover:text-rose-600 hover:bg-rose-50 cursor-pointer"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
+
       {lastScannedImport && (
         <div className="px-4 py-3.5 bg-emerald-50/90 border-b border-emerald-200 flex flex-col lg:flex-row lg:items-center justify-between gap-3">
           <div className="space-y-1.5">
@@ -857,15 +1232,40 @@ export const ExcelSheetView: React.FC<ExcelSheetViewProps> = ({
           ))}
         </div>
 
-        <div className="relative w-full sm:w-80">
-          <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
-          <input
-            type="text"
-            value={search}
-            onChange={(e) => setSearch(e.target.value)}
-            placeholder={t('ស្វែងរកតាមថ្ងៃ, Setup, កំហុស ឬចំណាំ...', 'Search by date, setup, mistake, or note...')}
-            className="w-full pl-9 pr-3 py-1.5 rounded-xl bg-white border border-slate-200 text-xs text-slate-800 focus:outline-none focus:ring-2 focus:ring-indigo-500/30 focus:border-indigo-500"
-          />
+        <div className="flex flex-wrap items-center gap-2 w-full sm:w-auto">
+          {selectedVisibleIds.length > 0 && (
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                onClick={handleDeleteSelectedRows}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold transition-colors whitespace-nowrap shrink-0 cursor-pointer shadow-xs"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+                {t(
+                  `លុប ${selectedVisibleIds.length} ជួរដែលបានជ្រើស`,
+                  `Delete ${selectedVisibleIds.length} selected`,
+                )}
+              </button>
+              <button
+                type="button"
+                onClick={() => setSelectedRowIds(new Set())}
+                className="px-2.5 py-1.5 rounded-xl bg-white border border-slate-200 hover:bg-slate-100 text-slate-600 text-xs font-medium cursor-pointer"
+              >
+                {t('បោះបង់', 'Clear')}
+              </button>
+            </div>
+          )}
+
+          <div className="relative flex-1 sm:w-80">
+            <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+            <input
+              type="text"
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              placeholder={t('ស្វែងរកតាមថ្ងៃ, Setup, កំហុស ឬចំណាំ...', 'Search by date, setup, mistake, or note...')}
+              className="w-full pl-9 pr-3 py-1.5 rounded-xl bg-white border border-slate-200 text-xs text-slate-800 focus:outline-none focus:ring-2 focus:ring-indigo-500/30 focus:border-indigo-500"
+            />
+          </div>
         </div>
       </div>
 
@@ -874,6 +1274,15 @@ export const ExcelSheetView: React.FC<ExcelSheetViewProps> = ({
         <table className="w-full text-left border-collapse text-xs">
           <thead className="sticky top-0 z-10 bg-slate-100 border-b border-slate-300 text-slate-700 font-semibold">
             <tr>
+              <th className="py-2.5 px-2 border-r border-slate-200 text-center w-9">
+                <input
+                  type="checkbox"
+                  checked={allVisibleSelected}
+                  onChange={toggleSelectAllVisible}
+                  aria-label={t('ជ្រើសទាំងអស់', 'Select all')}
+                  className="rounded border-slate-300 text-indigo-600 cursor-pointer"
+                />
+              </th>
               <th className="py-2.5 px-2.5 border-r border-slate-200 text-center w-10">#</th>
               <th className="py-2.5 px-2.5 border-r border-slate-200 min-w-[130px]">
                 <button
@@ -940,7 +1349,7 @@ export const ExcelSheetView: React.FC<ExcelSheetViewProps> = ({
           <tbody className="divide-y divide-slate-200">
             {rows.length === 0 ? (
               <tr>
-                <td colSpan={18} className="py-10 text-center text-slate-400">
+                <td colSpan={19} className="py-10 text-center text-slate-400">
                   {t(
                     'រកមិនឃើញទិន្នន័យត្រូវនឹងការស្វែងរកទេ។ ចុច "+ បន្ថែមជួរថ្មី" ដើម្បីកត់ត្រា។',
                     'No matching rows found. Click "+ Add Row" to create an entry.',
@@ -957,14 +1366,28 @@ export const ExcelSheetView: React.FC<ExcelSheetViewProps> = ({
                 const netKhr = formatSecondaryKHR(net, currency);
                 const eqKhr = formatSecondaryKHR(equity, currency);
                 const hasScreenshot = Boolean(screenshotMap[entry.id]);
+                const isSelected = selectedRowIds.has(entry.id);
 
                 return (
                   <tr
                     key={entry.id}
                     className={`hover:bg-indigo-50/35 transition-colors ${
-                      idx % 2 === 1 ? 'bg-slate-50/40' : 'bg-white'
+                      isSelected
+                        ? 'bg-indigo-50/75'
+                        : idx % 2 === 1
+                          ? 'bg-slate-50/40'
+                          : 'bg-white'
                     }`}
                   >
+                    <td className="py-1.5 px-2 border-r border-slate-200 text-center">
+                      <input
+                        type="checkbox"
+                        checked={isSelected}
+                        onChange={() => toggleSelectRow(entry.id)}
+                        aria-label={`Select row ${idx + 1}`}
+                        className="rounded border-slate-300 text-indigo-600 cursor-pointer"
+                      />
+                    </td>
                     <td className="py-1.5 px-2 border-r border-slate-200 text-center font-mono text-slate-400 tabular-nums">
                       {idx + 1}
                     </td>
@@ -1289,7 +1712,7 @@ export const ExcelSheetView: React.FC<ExcelSheetViewProps> = ({
           {/* Grand Total Footer */}
           <tfoot className="sticky bottom-0 z-10 bg-slate-900 text-white font-semibold border-t-2 border-slate-700">
             <tr>
-              <td colSpan={5} className="py-3 px-4 text-xs">
+              <td colSpan={6} className="py-3 px-4 text-xs">
                 {t(`សរុបរួម (Grand Total · ${rows.length} ជួរ)`, `Grand Total · ${rows.length} rows`)}
               </td>
               <td className="py-3 px-2.5 text-right font-mono tabular-nums text-xs">

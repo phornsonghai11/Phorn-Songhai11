@@ -182,21 +182,30 @@ export function shiftDaysISO(baseDate: Date, deltaDays: number): string {
   return toISODate(d);
 }
 
-export function formatUSD(value: number): string {
-  const abs = Math.abs(value);
-  const formatted = abs.toLocaleString('en-US', {
+function formatCompactUSDAmount(abs: number): string {
+  if (abs >= 999_995) {
+    const m = Number((abs / 1_000_000).toFixed(2));
+    return `${m}M`;
+  }
+  if (abs >= 999.995) {
+    const k = Number((abs / 1_000).toFixed(2));
+    return `${k}K`;
+  }
+  return abs.toLocaleString('en-US', {
     minimumFractionDigits: 2,
     maximumFractionDigits: 2,
   });
+}
+
+export function formatUSD(value: number): string {
+  const abs = Math.abs(value);
+  const formatted = formatCompactUSDAmount(abs);
   return value < 0 ? `-$${formatted}` : `$${formatted}`;
 }
 
 export function formatSignedUSD(value: number): string {
   if (Math.abs(value) < 0.005) return '$0.00';
-  const formatted = Math.abs(value).toLocaleString('en-US', {
-    minimumFractionDigits: 2,
-    maximumFractionDigits: 2,
-  });
+  const formatted = formatCompactUSDAmount(Math.abs(value));
   return value > 0 ? `+$${formatted}` : `-$${formatted}`;
 }
 
