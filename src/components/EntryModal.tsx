@@ -117,7 +117,11 @@ export const EntryModal: React.FC<EntryModalProps> = ({
       setScreenshotDataUrl(localMap[editingEntry.id] || '');
       setScreenshotRemoved(false);
       const checklistMap = getChecklistMap();
-      setCheckedRuleIds(checklistMap[editingEntry.id] || []);
+      setCheckedRuleIds(
+        Array.isArray(editingEntry.checklistRuleIds)
+          ? editingEntry.checklistRuleIds
+          : checklistMap[editingEntry.id] || [],
+      );
     } else {
       setDate(defaultDate || getTodayISO());
       setCategory(EntryCategory.TRADE);
@@ -252,6 +256,7 @@ export const EntryModal: React.FC<EntryModalProps> = ({
       emotion: category === EntryCategory.TRADE ? emotion.trim().slice(0, 80) : '',
       mistakeTag: category === EntryCategory.TRADE ? mistakeTag.trim().slice(0, 80) : '',
       chartUrl: chartUrl.trim().slice(0, 500),
+      checklistRuleIds: category === EntryCategory.TRADE ? checkedRuleIds.slice(0, 10) : [],
     };
     onSave(savedEntry);
     onClose();

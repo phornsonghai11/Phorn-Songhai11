@@ -46,11 +46,18 @@ service cloud.firestore {
         && data.updatedAt is timestamp;
     }
 
+    function isValidStringList(items, maxItems) {
+      return items is list
+        && items.size() <= maxItems
+        && (items.size() == 0 || (items[0] is string && items[0].size() <= 64));
+    }
+
     function isValidPreferences(data, userId) {
       return data.keys().hasAll(['ownerId', 'currencyMode', 'khrRate', 'activeAccountId', 'updatedAt'])
         && data.keys().hasOnly([
           'ownerId', 'currencyMode', 'khrRate', 'activeAccountId',
-          'lockPasswordHash', 'lockPasswordSalt', 'updatedAt'
+          'lockPasswordHash', 'lockPasswordSalt',
+          'maxTradesPerDay', 'autoLockMinutes', 'preTradeDraftIds', 'updatedAt'
         ])
         && data.ownerId is string
         && data.ownerId == userId
@@ -65,6 +72,9 @@ service cloud.firestore {
         && isValidId(data.activeAccountId)
         && (!('lockPasswordHash' in data) || (data.lockPasswordHash is string && data.lockPasswordHash.size() <= 128))
         && (!('lockPasswordSalt' in data) || (data.lockPasswordSalt is string && data.lockPasswordSalt.size() <= 64))
+        && (!('maxTradesPerDay' in data) || (data.maxTradesPerDay is number && data.maxTradesPerDay >= 1 && data.maxTradesPerDay <= 50))
+        && (!('autoLockMinutes' in data) || (data.autoLockMinutes is number && data.autoLockMinutes >= 0 && data.autoLockMinutes <= 120))
+        && (!('preTradeDraftIds' in data) || isValidStringList(data.preTradeDraftIds, 10))
         && data.updatedAt is timestamp;
     }
 
@@ -125,7 +135,7 @@ service cloud.firestore {
         && data.keys().hasOnly([
           'ownerId', 'accountId', 'date', 'category', 'direction', 'session',
           'lotSize', 'entryPrice', 'exitPrice', 'pips', 'grossAmount', 'fee',
-          'setup', 'note', 'emotion', 'mistakeTag', 'chartUrl',
+          'setup', 'note', 'emotion', 'mistakeTag', 'chartUrl', 'checklistRuleIds',
           'createdAt', 'updatedAt'
         ])
         && data.ownerId is string
@@ -164,6 +174,7 @@ service cloud.firestore {
         && data.mistakeTag.size() <= 80
         && data.chartUrl is string
         && data.chartUrl.size() <= 500
+        && (!('checklistRuleIds' in data) || isValidStringList(data.checklistRuleIds, 10))
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
@@ -205,7 +216,8 @@ service cloud.firestore {
           && incoming().updatedAt == request.time
           && incoming().diff(existing()).affectedKeys().hasOnly([
             'currencyMode', 'khrRate', 'activeAccountId',
-            'lockPasswordHash', 'lockPasswordSalt', 'updatedAt'
+            'lockPasswordHash', 'lockPasswordSalt',
+            'maxTradesPerDay', 'autoLockMinutes', 'preTradeDraftIds', 'updatedAt'
           ]);
         allow delete: if isValidId(userId) && isValidId(prefId) && isOwner(userId);
       }
@@ -255,7 +267,7 @@ service cloud.firestore {
           && incoming().diff(existing()).affectedKeys().hasOnly([
             'date', 'category', 'direction', 'session', 'lotSize',
             'entryPrice', 'exitPrice', 'pips', 'grossAmount', 'fee',
-            'setup', 'note', 'emotion', 'mistakeTag', 'chartUrl', 'updatedAt'
+            'setup', 'note', 'emotion', 'mistakeTag', 'chartUrl', 'checklistRuleIds', 'updatedAt'
           ]);
         allow delete: if isValidId(userId) && isValidId(entryId) && isOwner(userId);
       }

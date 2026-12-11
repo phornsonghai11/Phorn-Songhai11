@@ -26,6 +26,8 @@ interface PreTradeChecklistViewProps {
   startingCapital: number;
   maxDailyLossPercent: number;
   currency: CurrencySettings;
+  checkedIds?: string[];
+  onChangeCheckedIds?: (nextIds: string[]) => void;
   onLogTrade: () => void;
   onOpenLotCalculator: () => void;
   onUpdateMaxDailyLossPercent: (pct: number) => void;
@@ -39,6 +41,8 @@ export const PreTradeChecklistView: React.FC<PreTradeChecklistViewProps> = ({
   startingCapital,
   maxDailyLossPercent,
   currency,
+  checkedIds: controlledCheckedIds,
+  onChangeCheckedIds,
   onLogTrade,
   onOpenLotCalculator,
   onUpdateMaxDailyLossPercent,
@@ -46,7 +50,7 @@ export const PreTradeChecklistView: React.FC<PreTradeChecklistViewProps> = ({
 }) => {
   const { lang, t } = useLanguage();
 
-  const [checkedIds, setCheckedIds] = useState<string[]>(() => {
+  const [localCheckedIds, setLocalCheckedIds] = useState<string[]>(() => {
     try {
       const raw = localStorage.getItem(PRETRADE_DRAFT_KEY);
       if (raw) {
@@ -58,6 +62,17 @@ export const PreTradeChecklistView: React.FC<PreTradeChecklistViewProps> = ({
     }
     return [];
   });
+
+  const checkedIds = controlledCheckedIds ?? localCheckedIds;
+
+  const setCheckedIds = (updater: string[] | ((prev: string[]) => string[])) => {
+    const next = typeof updater === 'function' ? updater(checkedIds) : updater;
+    if (onChangeCheckedIds) {
+      onChangeCheckedIds(next);
+    } else {
+      setLocalCheckedIds(next);
+    }
+  };
 
   useEffect(() => {
     try {

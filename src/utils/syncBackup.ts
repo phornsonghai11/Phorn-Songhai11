@@ -21,6 +21,8 @@ export interface JournalBackupPayload {
     activeAccountId: string;
   };
   maxTradesPerDay?: number;
+  autoLockMinutes?: number;
+  preTradeDraftIds?: string[];
 }
 
 const VAULT_DB_NAME = 'xauusd_pro_journal_vault';
@@ -108,6 +110,14 @@ export function normalizeBackupPayload(
       emotion: String(item.emotion || '').slice(0, 80),
       mistakeTag: String(item.mistakeTag || '').slice(0, 80),
       chartUrl: String(item.chartUrl || '').slice(0, 500),
+      ...(Array.isArray(item.checklistRuleIds)
+        ? {
+            checklistRuleIds: item.checklistRuleIds
+              .filter((r): r is string => typeof r === 'string' && r.length > 0)
+              .map((r) => r.slice(0, 64))
+              .slice(0, 10),
+          }
+        : {}),
     };
   });
 
@@ -131,8 +141,21 @@ export function normalizeBackupPayload(
     },
     maxTradesPerDay:
       typeof raw.maxTradesPerDay === 'number' && raw.maxTradesPerDay >= 1
-        ? Math.round(raw.maxTradesPerDay)
+        ? Math.min(50, Math.round(raw.maxTradesPerDay))
         : fallbackMaxTrades,
+    ...(typeof raw.autoLockMinutes === 'number' &&
+    Number.isFinite(raw.autoLockMinutes) &&
+    raw.autoLockMinutes >= 0
+      ? { autoLockMinutes: Math.min(120, Math.round(raw.autoLockMinutes)) }
+      : {}),
+    ...(Array.isArray(raw.preTradeDraftIds)
+      ? {
+          preTradeDraftIds: raw.preTradeDraftIds
+            .filter((r): r is string => typeof r === 'string' && r.length > 0)
+            .map((r) => r.slice(0, 64))
+            .slice(0, 10),
+        }
+      : {}),
   };
 }
 

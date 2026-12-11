@@ -1,6 +1,7 @@
 import React, { useMemo, useRef, useState } from 'react';
 import {
   ArrowUpDown,
+  CheckCircle2,
   Download,
   ExternalLink,
   FileSpreadsheet,
@@ -10,6 +11,7 @@ import {
   Search,
   Trash2,
   Upload,
+  X,
 } from 'lucide-react';
 import {
   CurrencySettings,
@@ -37,6 +39,7 @@ import {
   getScreenshotMap,
   getTodayISO,
 } from '../utils/tradingMath';
+import { MTParseResult, parseMTReportFile } from '../utils/mtImporter';
 import { NumberInput } from './NumberInput';
 import { useLanguage } from '../contexts/LanguageContext';
 
@@ -77,7 +80,11 @@ export const ExcelSheetView: React.FC<ExcelSheetViewProps> = ({
   const [sortKey, setSortKey] = useState<SortKey>('date');
   const [sortAsc, setSortAsc] = useState(false);
   const [importMsg, setImportMsg] = useState<string | null>(null);
+  const [mtPreview, setMtPreview] = useState<MTParseResult | null>(null);
+  const [includeOtherSymbols, setIncludeOtherSymbols] = useState(false);
+  const [includeMtCashflow, setIncludeMtCashflow] = useState(true);
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const mtInputRef = useRef<HTMLInputElement>(null);
 
   const screenshotMap = useMemo(() => getScreenshotMap(), [entries]);
 
@@ -210,6 +217,71 @@ export const ExcelSheetView: React.FC<ExcelSheetViewProps> = ({
     setTimeout(() => setImportMsg(null), 4000);
   };
 
+  const handleMtFileSelect = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    try {
+      const result = await parseMTReportFile(file, activeAccountId);
+      const totalFound =
+        result.xauusdEntries.length +
+        result.otherTradeEntries.length +
+        result.cashflowEntries.length;
+      if (totalFound === 0) {
+        setImportMsg(
+          t(
+            'រកមិនឃើញប្រវត្តិ Trade ក្នុងឯកសារ MT4/MT5 នេះទេ។ សូមប្រាកដថាជាឯកសារ Report (.xlsx / .xls / .csv) ពី MT4 ឬ MT5។',
+            'No MT4/MT5 trades found in this file. Please export History/Positions Report (.xlsx/.xls/.csv).',
+          ),
+        );
+        setTimeout(() => setImportMsg(null), 5000);
+        return;
+      }
+      setIncludeOtherSymbols(result.xauusdEntries.length === 0 && result.otherTradeEntries.length > 0);
+      setIncludeMtCashflow(result.cashflowEntries.length > 0);
+      setMtPreview(result);
+    } catch {
+      setImportMsg(
+        t(
+          'មិនអាចអានឯកសារ MT4/MT5 បានទេ សូមពិនិត្យទម្រង់ .xlsx / .xls / .csv ម្ដងទៀត។',
+          'Failed to parse MT4/MT5 report file.',
+        ),
+      );
+      setTimeout(() => setImportMsg(null), 5000);
+    }
+  };
+
+  const handleConfirmMtImport = () => {
+    if (!mtPreview) return;
+    const existingIds = new Set(allEntries.map((item) => item.id));
+    const candidates: TradingEntry[] = [
+      ...mtPreview.xauusdEntries,
+      ...(includeOtherSymbols ? mtPreview.otherTradeEntries : []),
+      ...(includeMtCashflow ? mtPreview.cashflowEntries : []),
+    ];
+    const freshEntries = candidates.filter((item) => !existingIds.has(item.id));
+    const skippedDuplicates = candidates.length - freshEntries.length;
+
+    if (freshEntries.length > 0) {
+      onImportEntries(freshEntries);
+      setImportMsg(
+        t(
+          `បាននាំចូល ${freshEntries.length} ជួរពី ${mtPreview.formatLabel} ជោគជ័យ${skippedDuplicates > 0 ? ` (រំលងទិន្នន័យស្ទួន ${skippedDuplicates})` : ''}!`,
+          `Imported ${freshEntries.length} rows from ${mtPreview.formatLabel}${skippedDuplicates > 0 ? ` (${skippedDuplicates} duplicates skipped)` : ''}!`,
+        ),
+      );
+    } else {
+      setImportMsg(
+        t(
+          `កំណត់ត្រាទាំង ${candidates.length} មានរួចហើយក្នុងតារាង (គ្មានទិន្នន័យថ្មីត្រូវបន្ថែម)។`,
+          `All ${candidates.length} rows already exist in this account.`,
+        ),
+      );
+    }
+    setMtPreview(null);
+    setTimeout(() => setImportMsg(null), 5000);
+  };
+
   const netKhrTotal = formatSecondaryKHR(totals.net, currency);
 
   return (
@@ -261,6 +333,21 @@ export const ExcelSheetView: React.FC<ExcelSheetViewProps> = ({
           </button>
 
           <button
+            onClick={() => mtInputRef.current?.click()}
+            className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-semibold text-teal-800 bg-teal-50 border border-teal-300 hover:bg-teal-100 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            <Upload className="w-3.5 h-3.5" />
+            {t('នាំចូល MT4/MT5', 'Import MT4/MT5')}
+          </button>
+          <input
+            ref={mtInputRef}
+            type="file"
+            accept=".xlsx,.xls,.csv,.htm,.html"
+            onChange={handleMtFileSelect}
+            className="hidden"
+          />
+
+          <button
             onClick={() => fileInputRef.current?.click()}
             className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-semibold text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
           >
@@ -276,6 +363,85 @@ export const ExcelSheetView: React.FC<ExcelSheetViewProps> = ({
           />
         </div>
       </div>
+
+      {mtPreview && (
+        <div className="px-4 py-3.5 bg-teal-50/90 border-b border-teal-200 flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+          <div className="space-y-1.5">
+            <div className="flex flex-wrap items-center gap-2 text-xs font-bold text-teal-950">
+              <CheckCircle2 className="w-4 h-4 text-teal-600 shrink-0" />
+              <span>
+                {t(
+                  `រកឃើញប្រវត្តិ ${mtPreview.formatLabel}: XAUUSD/GOLD ${mtPreview.xauusdEntries.length} Trades`,
+                  `Detected ${mtPreview.formatLabel} History: ${mtPreview.xauusdEntries.length} XAUUSD/GOLD trades`,
+                )}
+              </span>
+              {mtPreview.otherTradeEntries.length > 0 && (
+                <span className="px-2 py-0.5 rounded-md bg-white border border-teal-200 text-slate-700 font-semibold">
+                  +{mtPreview.otherTradeEntries.length} {t('គូផ្សេងទៀត', 'other pairs')}
+                </span>
+              )}
+              {mtPreview.cashflowEntries.length > 0 && (
+                <span className="px-2 py-0.5 rounded-md bg-white border border-teal-200 text-slate-700 font-semibold">
+                  +{mtPreview.cashflowEntries.length} {t('ដាក់/ដកប្រាក់', 'deposits/withdrawals')}
+                </span>
+              )}
+            </div>
+            <div className="flex flex-wrap items-center gap-4 text-xs text-teal-900">
+              {mtPreview.otherTradeEntries.length > 0 && (
+                <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={includeOtherSymbols}
+                    onChange={(e) => setIncludeOtherSymbols(e.target.checked)}
+                    className="rounded border-teal-300 text-teal-600"
+                  />
+                  <span>
+                    {t(
+                      `រួមបញ្ចូលគូផ្សេង (${mtPreview.otherTradeEntries.length})`,
+                      `Include other symbols (${mtPreview.otherTradeEntries.length})`,
+                    )}
+                  </span>
+                </label>
+              )}
+              {mtPreview.cashflowEntries.length > 0 && (
+                <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={includeMtCashflow}
+                    onChange={(e) => setIncludeMtCashflow(e.target.checked)}
+                    className="rounded border-teal-300 text-teal-600"
+                  />
+                  <span>
+                    {t(
+                      `រួមបញ្ចូលដាក់/ដកប្រាក់ (${mtPreview.cashflowEntries.length})`,
+                      `Include deposits/withdrawals (${mtPreview.cashflowEntries.length})`,
+                    )}
+                  </span>
+                </label>
+              )}
+            </div>
+          </div>
+
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={handleConfirmMtImport}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-teal-600 hover:bg-teal-700 text-white text-xs font-bold cursor-pointer"
+            >
+              <CheckCircle2 className="w-3.5 h-3.5" />
+              {t('បញ្ជាក់ការនាំចូល', 'Confirm Import')}
+            </button>
+            <button
+              type="button"
+              onClick={() => setMtPreview(null)}
+              className="inline-flex items-center gap-1 px-3 py-2 rounded-xl bg-white border border-slate-300 hover:bg-slate-50 text-slate-600 text-xs font-semibold cursor-pointer"
+            >
+              <X className="w-3.5 h-3.5" />
+              {t('បោះបង់', 'Cancel')}
+            </button>
+          </div>
+        </div>
+      )}
 
       {importMsg && (
         <div className="px-4 py-2 bg-indigo-50 border-b border-indigo-200 text-xs font-medium text-indigo-800">

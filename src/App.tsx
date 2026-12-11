@@ -115,6 +115,8 @@ const STORAGE_ENTRIES_KEY = 'xauusd_ledger_entries_v1';
 const STORAGE_TARGETS_LEGACY_KEY = 'xauusd_ledger_targets_v1';
 const STORAGE_PREFS_KEY = 'xauusd_ledger_prefs_v1';
 const STORAGE_UNSYNCED_KEY = 'xauusd_unsynced_local_v1';
+const STORAGE_AUTOLOCK_KEY = 'xauusd_autolock_minutes_v1';
+const STORAGE_PRETRADE_DRAFT_KEY = 'xauusd_excel_pretrade_draft_v1';
 const OWNER_EMAIL = 'phornsonghai11@gmail.com';
 
 function markUnsyncedLocal(flag: boolean) {
@@ -138,6 +140,39 @@ interface StoredPrefs {
 function sanitizeId(raw: string, fallbackPrefix = 'id'): string {
   const cleaned = String(raw || '').replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 120);
   return cleaned.length > 0 ? cleaned : `${fallbackPrefix}-${Date.now()}`;
+}
+
+function sanitizeStringList(raw: unknown, maxItems = 10): string[] {
+  if (!Array.isArray(raw)) return [];
+  return raw
+    .filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
+    .map((item) => item.trim().slice(0, 64))
+    .slice(0, maxItems);
+}
+
+function loadInitialAutoLockMinutes(): number {
+  try {
+    const raw = localStorage.getItem(STORAGE_AUTOLOCK_KEY);
+    if (raw !== null) {
+      const n = Number(raw);
+      if (Number.isFinite(n) && n >= 0 && n <= 120) return Math.round(n);
+    }
+  } catch {
+    // ignore
+  }
+  return 5;
+}
+
+function loadInitialPreTradeDraftIds(): string[] {
+  try {
+    const raw = localStorage.getItem(STORAGE_PRETRADE_DRAFT_KEY);
+    if (raw) {
+      return sanitizeStringList(JSON.parse(raw), 10);
+    }
+  } catch {
+    // ignore
+  }
+  return [];
 }
 
 function toAccountCreatePayload(acc: TradingAccount, ownerId: string) {
@@ -192,6 +227,7 @@ function toEntryCreatePayload(entry: TradingEntry, ownerId: string) {
     emotion: String(entry.emotion || '').slice(0, 80),
     mistakeTag: String(entry.mistakeTag || '').slice(0, 80),
     chartUrl: String(entry.chartUrl || '').slice(0, 500),
+    checklistRuleIds: sanitizeStringList(entry.checklistRuleIds, 10),
     createdAt: serverTimestamp(),
     updatedAt: serverTimestamp(),
   };
@@ -222,6 +258,7 @@ function toEntryUpdatePayload(entry: TradingEntry) {
     emotion: String(entry.emotion || '').slice(0, 80),
     mistakeTag: String(entry.mistakeTag || '').slice(0, 80),
     chartUrl: String(entry.chartUrl || '').slice(0, 500),
+    checklistRuleIds: sanitizeStringList(entry.checklistRuleIds, 10),
     updatedAt: serverTimestamp(),
   };
 
@@ -282,6 +319,7 @@ function loadInitialEntries(defaultAccountId: string): TradingEntry[] {
           emotion: item.emotion || '',
           mistakeTag: item.mistakeTag || '',
           chartUrl: item.chartUrl || '',
+          checklistRuleIds: sanitizeStringList(item.checklistRuleIds, 10),
         }));
       }
     }
@@ -363,7 +401,16 @@ export default function App() {
   const [modalDefaultDate, setModalDefaultDate] = useState<string | undefined>(undefined);
   const [editingEntry, setEditingEntry] = useState<TradingEntry | null>(null);
   const [maxTradesPerDay, setMaxTradesPerDay] = useState<number>(loadMaxTradesPerDay);
+  const [autoLockMinutes, setAutoLockMinutes] = useState<number>(loadInitialAutoLockMinutes);
+  const [preTradeDraftIds, setPreTradeDraftIds] = useState<string[]>(loadInitialPreTradeDraftIds);
   const [now, setNow] = useState<Date>(() => new Date());
+
+  const maxTradesPerDayRef = useRef(maxTradesPerDay);
+  const autoLockMinutesRef = useRef(autoLockMinutes);
+  const preTradeDraftIdsRef = useRef(preTradeDraftIds);
+  maxTradesPerDayRef.current = maxTradesPerDay;
+  autoLockMinutesRef.current = autoLockMinutes;
+  preTradeDraftIdsRef.current = preTradeDraftIds;
 
   useEffect(() => {
     const timer = window.setInterval(() => setNow(new Date()), 1000);
@@ -373,6 +420,22 @@ export default function App() {
   useEffect(() => {
     saveMaxTradesPerDay(maxTradesPerDay);
   }, [maxTradesPerDay]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(STORAGE_AUTOLOCK_KEY, String(autoLockMinutes));
+    } catch {
+      // ignore quota
+    }
+  }, [autoLockMinutes]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(STORAGE_PRETRADE_DRAFT_KEY, JSON.stringify(preTradeDraftIds));
+    } catch {
+      // ignore quota
+    }
+  }, [preTradeDraftIds]);
 
   // Persist locally as offline/signed-out cache
   useEffect(() => {
@@ -413,6 +476,8 @@ export default function App() {
       if (vault.entries?.length > 0) setEntries(vault.entries);
       if (vault.prefs) setPrefs(vault.prefs);
       if (vault.maxTradesPerDay) setMaxTradesPerDay(vault.maxTradesPerDay);
+      if (typeof vault.autoLockMinutes === 'number') setAutoLockMinutes(vault.autoLockMinutes);
+      if (Array.isArray(vault.preTradeDraftIds)) setPreTradeDraftIds(vault.preTradeDraftIds);
     });
     return () => {
       cancelled = true;
@@ -428,10 +493,12 @@ export default function App() {
         entries,
         prefs,
         maxTradesPerDay,
+        autoLockMinutes,
+        preTradeDraftIds,
       });
     }, 500);
     return () => window.clearTimeout(timer);
-  }, [accounts, entries, prefs, maxTradesPerDay]);
+  }, [accounts, entries, prefs, maxTradesPerDay, autoLockMinutes, preTradeDraftIds]);
 
   // Detect free #sync=... link opened from Telegram / Messenger / another device
   useEffect(() => {
@@ -584,6 +651,9 @@ export default function App() {
               currencyMode: localPrefs.currencyMode,
               khrRate: Math.min(100000, Math.max(100, Number(localPrefs.khrRate) || 4100)),
               activeAccountId: sanitizeId(validActiveId, 'acc'),
+              maxTradesPerDay: Math.min(50, Math.max(1, Math.round(maxTradesPerDayRef.current || 3))),
+              autoLockMinutes: Math.min(120, Math.max(0, Math.round(autoLockMinutesRef.current ?? 5))),
+              preTradeDraftIds: sanitizeStringList(preTradeDraftIdsRef.current, 10),
               updatedAt: serverTimestamp(),
             },
           });
@@ -701,6 +771,15 @@ export default function App() {
               setLockCreds(null);
               saveLocalLockMeta(null);
             }
+            if (typeof d.maxTradesPerDay === 'number' && d.maxTradesPerDay >= 1 && d.maxTradesPerDay <= 50) {
+              setMaxTradesPerDay(Math.round(d.maxTradesPerDay));
+            }
+            if (typeof d.autoLockMinutes === 'number' && d.autoLockMinutes >= 0 && d.autoLockMinutes <= 120) {
+              setAutoLockMinutes(Math.round(d.autoLockMinutes));
+            }
+            if (Array.isArray(d.preTradeDraftIds)) {
+              setPreTradeDraftIds(sanitizeStringList(d.preTradeDraftIds, 10));
+            }
             setLastSyncedAt(new Date());
           }
         },
@@ -774,6 +853,7 @@ export default function App() {
               emotion: String(d.emotion || ''),
               mistakeTag: String(d.mistakeTag || ''),
               chartUrl: String(d.chartUrl || ''),
+              checklistRuleIds: sanitizeStringList(d.checklistRuleIds, 10),
             };
           });
           setEntries(list.sort((a, b) => b.date.localeCompare(a.date)));
@@ -837,9 +917,28 @@ export default function App() {
   }, [accountEntries, targets.startingCapital]);
 
   const syncPrefsToCloud = useCallback(
-    async (nextPrefs: StoredPrefs) => {
+    async (
+      nextPrefs: StoredPrefs,
+      extraPatch?: {
+        maxTradesPerDay?: number;
+        autoLockMinutes?: number;
+        preTradeDraftIds?: string[];
+      },
+    ) => {
       if (!user) return;
       const prefRef = doc(db, 'users', user.uid, 'preferences', 'main');
+      const nextMaxTrades = Math.min(
+        50,
+        Math.max(1, Math.round(extraPatch?.maxTradesPerDay ?? maxTradesPerDayRef.current ?? 3)),
+      );
+      const nextAutoLock = Math.min(
+        120,
+        Math.max(0, Math.round(extraPatch?.autoLockMinutes ?? autoLockMinutesRef.current ?? 5)),
+      );
+      const nextDraftIds = sanitizeStringList(
+        extraPatch?.preTradeDraftIds ?? preTradeDraftIdsRef.current,
+        10,
+      );
       try {
         if (!hasCloudPrefsRef.current) {
           await setDoc(prefRef, {
@@ -847,6 +946,9 @@ export default function App() {
             currencyMode: nextPrefs.currencyMode,
             khrRate: Math.min(100000, Math.max(100, Number(nextPrefs.khrRate) || 4100)),
             activeAccountId: sanitizeId(nextPrefs.activeAccountId, 'acc'),
+            maxTradesPerDay: nextMaxTrades,
+            autoLockMinutes: nextAutoLock,
+            preTradeDraftIds: nextDraftIds,
             ...(lockCredsRef.current
               ? {
                   lockPasswordHash: lockCredsRef.current.hash,
@@ -861,6 +963,9 @@ export default function App() {
             currencyMode: nextPrefs.currencyMode,
             khrRate: Math.min(100000, Math.max(100, Number(nextPrefs.khrRate) || 4100)),
             activeAccountId: sanitizeId(nextPrefs.activeAccountId, 'acc'),
+            ...(extraPatch?.maxTradesPerDay !== undefined ? { maxTradesPerDay: nextMaxTrades } : {}),
+            ...(extraPatch?.autoLockMinutes !== undefined ? { autoLockMinutes: nextAutoLock } : {}),
+            ...(extraPatch?.preTradeDraftIds !== undefined ? { preTradeDraftIds: nextDraftIds } : {}),
             updatedAt: serverTimestamp(),
           });
         }
@@ -880,6 +985,36 @@ export default function App() {
     setPrefs(next);
     if (!user) markUnsyncedLocal(true);
     void syncPrefsToCloud(next);
+  };
+
+  const handleUpdateMaxTradesPerDay = (nextMax: number) => {
+    const clamped = Math.min(50, Math.max(1, Math.round(Number(nextMax) || 1)));
+    setMaxTradesPerDay(clamped);
+    if (!user) {
+      markUnsyncedLocal(true);
+      return;
+    }
+    void syncPrefsToCloud(prefsRef.current, { maxTradesPerDay: clamped });
+  };
+
+  const handleUpdateAutoLockMinutes = (mins: number) => {
+    const clamped = Math.min(120, Math.max(0, Math.round(Number(mins) || 0)));
+    setAutoLockMinutes(clamped);
+    if (!user) {
+      markUnsyncedLocal(true);
+      return;
+    }
+    void syncPrefsToCloud(prefsRef.current, { autoLockMinutes: clamped });
+  };
+
+  const handleUpdatePreTradeDraftIds = (nextIds: string[]) => {
+    const clean = sanitizeStringList(nextIds, 10);
+    setPreTradeDraftIds(clean);
+    if (!user) {
+      markUnsyncedLocal(true);
+      return;
+    }
+    void syncPrefsToCloud(prefsRef.current, { preTradeDraftIds: clean });
   };
 
   const handleUpdateAccount = async (id: string, patch: Partial<TradingAccount>) => {
@@ -1338,6 +1473,8 @@ export default function App() {
       setEntries(nextEntries);
       setPrefs(nextPrefs);
       if (payload.maxTradesPerDay) setMaxTradesPerDay(payload.maxTradesPerDay);
+      if (typeof payload.autoLockMinutes === 'number') setAutoLockMinutes(payload.autoLockMinutes);
+      if (Array.isArray(payload.preTradeDraftIds)) setPreTradeDraftIds(payload.preTradeDraftIds);
 
       if (!user) {
         markUnsyncedLocal(true);
@@ -1519,6 +1656,9 @@ export default function App() {
           currencyMode: prefsRef.current.currencyMode,
           khrRate: Math.min(100000, Math.max(100, Number(prefsRef.current.khrRate) || 4100)),
           activeAccountId: sanitizeId(prefsRef.current.activeAccountId, 'acc'),
+          maxTradesPerDay: Math.min(50, Math.max(1, Math.round(maxTradesPerDayRef.current || 3))),
+          autoLockMinutes: Math.min(120, Math.max(0, Math.round(autoLockMinutesRef.current ?? 5))),
+          preTradeDraftIds: sanitizeStringList(preTradeDraftIdsRef.current, 10),
           lockPasswordHash: hash,
           lockPasswordSalt: salt,
           updatedAt: serverTimestamp(),
@@ -1569,14 +1709,77 @@ export default function App() {
     }
   };
 
-  const handleLockAppNow = () => {
+  const handleLockAppNow = useCallback(() => {
     setSessionUnlocked(false);
     setIsPasswordUnlocked(false);
     setForceResetPassword(false);
     setPasswordInput('');
     setConfirmPasswordInput('');
     setPasswordError(null);
-  };
+  }, []);
+
+  // Auto-Lock Inactivity & Sleep/Visibility Timer
+  useEffect(() => {
+    const ownerSignedIn = Boolean(
+      user && user.emailVerified && (user.email || '').trim().toLowerCase() === OWNER_EMAIL,
+    );
+    if (!ownerSignedIn || !lockCreds || !isPasswordUnlocked || autoLockMinutes <= 0) {
+      return;
+    }
+
+    const timeoutMs = autoLockMinutes * 60_000;
+    let lastActivityAt = Date.now();
+    let lastRecorded = lastActivityAt;
+
+    const checkIdleAndLock = (): boolean => {
+      if (Date.now() - lastActivityAt >= timeoutMs) {
+        handleLockAppNow();
+        return true;
+      }
+      return false;
+    };
+
+    const onActivity = () => {
+      if (checkIdleAndLock()) return;
+      const ts = Date.now();
+      if (ts - lastRecorded > 2000) {
+        lastRecorded = ts;
+        lastActivityAt = ts;
+      }
+    };
+
+    const onVisibilityChange = () => {
+      if (document.visibilityState === 'visible') {
+        if (!checkIdleAndLock()) {
+          lastActivityAt = Date.now();
+          lastRecorded = lastActivityAt;
+        }
+      }
+    };
+
+    const events: Array<keyof WindowEventMap> = [
+      'pointerdown',
+      'keydown',
+      'mousemove',
+      'scroll',
+      'touchstart',
+    ];
+    for (const ev of events) {
+      window.addEventListener(ev, onActivity, { passive: true });
+    }
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    const intervalId = window.setInterval(() => {
+      void checkIdleAndLock();
+    }, 10_000);
+
+    return () => {
+      for (const ev of events) {
+        window.removeEventListener(ev, onActivity);
+      }
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+      window.clearInterval(intervalId);
+    };
+  }, [user, lockCreds, isPasswordUnlocked, autoLockMinutes, handleLockAppNow]);
 
   const handleUnlockWithPassword = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -2382,12 +2585,14 @@ export default function App() {
               startingCapital={targets.startingCapital}
               maxDailyLossPercent={targets.maxDailyLossPercent}
               currency={currency}
+              checkedIds={preTradeDraftIds}
+              onChangeCheckedIds={handleUpdatePreTradeDraftIds}
               onLogTrade={() => handleOpenAddModal()}
               onOpenLotCalculator={() => setActiveTab(DashboardTab.LOT_CALCULATOR)}
               onUpdateMaxDailyLossPercent={(pct) =>
                 handleUpdateTargets({ maxDailyLossPercent: pct })
               }
-              onChangeMaxTradesPerDay={setMaxTradesPerDay}
+              onChangeMaxTradesPerDay={handleUpdateMaxTradesPerDay}
             />
           )}
 
@@ -2415,7 +2620,7 @@ export default function App() {
               startingCapital={targets.startingCapital}
               currency={currency}
               maxTradesPerDay={maxTradesPerDay}
-              onChangeMaxTradesPerDay={setMaxTradesPerDay}
+              onChangeMaxTradesPerDay={handleUpdateMaxTradesPerDay}
               onAddEntryForDate={(date) => handleOpenAddModal(date)}
               onEditEntry={handleOpenEditModal}
               onDeleteEntry={handleDeleteEntry}
@@ -2530,6 +2735,7 @@ export default function App() {
         entries={entries}
         prefs={prefs}
         maxTradesPerDay={maxTradesPerDay}
+        autoLockMinutes={autoLockMinutes}
         hasAppPassword={Boolean(lockCreds)}
         onClose={() => setIsCloudSyncModalOpen(false)}
         onClearIncomingSync={() => setIncomingSyncPayload(null)}
@@ -2539,6 +2745,7 @@ export default function App() {
         onRestoreBackup={handleRestoreBackup}
         onSetAppPassword={handleSetAppPassword}
         onRemoveAppPassword={handleRemoveAppPassword}
+        onChangeAutoLockMinutes={handleUpdateAutoLockMinutes}
         onLockAppNow={handleLockAppNow}
       />
 

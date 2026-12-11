@@ -97,6 +97,7 @@ export interface TradingEntry {
   emotion?: string;
   mistakeTag?: string;
   chartUrl?: string;
+  checklistRuleIds?: string[];
 }
 
 export interface DailyAggregate {

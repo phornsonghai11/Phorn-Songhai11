@@ -6,16 +6,25 @@ import {
   Brain,
   Calculator,
   Calendar,
+  Clock,
   FileSpreadsheet,
   Layers,
   ShieldCheck,
+  Sparkles,
   Target,
 } from 'lucide-react';
-import { CurrencySettings, EntryCategory, PeriodStats, TradingEntry } from '../types/trading';
+import {
+  CurrencySettings,
+  EntryCategory,
+  PeriodStats,
+  TradingEntry,
+  TradingSession,
+} from '../types/trading';
 import {
   MISTAKE_GROUPS,
   formatPercent,
   formatPrimaryMoney,
+  formatSecondaryKHR,
   formatSignedPrimaryMoney,
   getNetAmount,
 } from '../utils/tradingMath';
@@ -50,21 +59,183 @@ export const ExtrasAndCalculator: React.FC<ExtrasAndCalculatorProps> = ({
     const trades = entries.filter((e) => e.category === EntryCategory.TRADE);
     const map = new Map<
       string,
-      { setup: string; count: number; wins: number; net: number; lots: number }
+      {
+        setup: string;
+        count: number;
+        wins: number;
+        losses: number;
+        grossWin: number;
+        grossLoss: number;
+        net: number;
+        lots: number;
+      }
     >();
 
     for (const tr of trades) {
       const key = tr.setup?.trim() || t('ទូទៅ (Unspecified)', 'Unspecified');
-      const row = map.get(key) ?? { setup: key, count: 0, wins: 0, net: 0, lots: 0 };
+      const row = map.get(key) ?? {
+        setup: key,
+        count: 0,
+        wins: 0,
+        losses: 0,
+        grossWin: 0,
+        grossLoss: 0,
+        net: 0,
+        lots: 0,
+      };
       const net = getNetAmount(tr);
       row.count += 1;
-      if (net > 0) row.wins += 1;
+      if (net > 0) {
+        row.wins += 1;
+        row.grossWin += net;
+      } else if (net < 0) {
+        row.losses += 1;
+        row.grossLoss += Math.abs(net);
+      }
       row.net += net;
       row.lots += tr.lotSize || 0;
       map.set(key, row);
     }
 
     return Array.from(map.values()).sort((a, b) => b.net - a.net);
+  }, [entries, t]);
+
+  const { sessionStats, bestCombo } = useMemo(() => {
+    const trades = entries.filter((e) => e.category === EntryCategory.TRADE);
+    const sessionOrder: TradingSession[] = [
+      TradingSession.ASIAN,
+      TradingSession.LONDON,
+      TradingSession.OVERLAP,
+      TradingSession.NEW_YORK,
+      TradingSession.GENERAL,
+    ];
+    const sessionMeta: Record<
+      TradingSession,
+      { labelKm: string; labelEn: string; hours: string; badgeClass: string }
+    > = {
+      [TradingSession.ASIAN]: {
+        labelKm: 'Asian Session (អាស៊ី)',
+        labelEn: 'Asian Session',
+        hours: '06:00 - 14:00 ICT',
+        badgeClass: 'bg-sky-50 text-sky-700 border-sky-200',
+      },
+      [TradingSession.LONDON]: {
+        labelKm: 'London Session (ឡុងដ៍)',
+        labelEn: 'London Session',
+        hours: '14:00 - 19:00 ICT',
+        badgeClass: 'bg-indigo-50 text-indigo-700 border-indigo-200',
+      },
+      [TradingSession.OVERLAP]: {
+        labelKm: 'London/NY Overlap',
+        labelEn: 'London/NY Overlap',
+        hours: '19:00 - 23:00 ICT',
+        badgeClass: 'bg-amber-50 text-amber-800 border-amber-200',
+      },
+      [TradingSession.NEW_YORK]: {
+        labelKm: 'New York Session (ញូវយ៉ក)',
+        labelEn: 'New York Session',
+        hours: '23:00 - 04:00 ICT',
+        badgeClass: 'bg-violet-50 text-violet-700 border-violet-200',
+      },
+      [TradingSession.GENERAL]: {
+        labelKm: 'ទូទៅ (General)',
+        labelEn: 'General',
+        hours: 'All Hours',
+        badgeClass: 'bg-slate-100 text-slate-700 border-slate-200',
+      },
+    };
+
+    const sMap = new Map<
+      TradingSession,
+      {
+        session: TradingSession;
+        count: number;
+        wins: number;
+        losses: number;
+        grossWin: number;
+        grossLoss: number;
+        net: number;
+        lots: number;
+        setupNet: Map<string, { count: number; wins: number; net: number }>;
+      }
+    >();
+
+    for (const s of sessionOrder) {
+      sMap.set(s, {
+        session: s,
+        count: 0,
+        wins: 0,
+        losses: 0,
+        grossWin: 0,
+        grossLoss: 0,
+        net: 0,
+        lots: 0,
+        setupNet: new Map(),
+      });
+    }
+
+    for (const tr of trades) {
+      const sess = sessionOrder.includes(tr.session) ? tr.session : TradingSession.GENERAL;
+      const bucket = sMap.get(sess)!;
+      const net = getNetAmount(tr);
+      bucket.count += 1;
+      if (net > 0) {
+        bucket.wins += 1;
+        bucket.grossWin += net;
+      } else if (net < 0) {
+        bucket.losses += 1;
+        bucket.grossLoss += Math.abs(net);
+      }
+      bucket.net += net;
+      bucket.lots += tr.lotSize || 0;
+
+      const setupKey = tr.setup?.trim() || t('ទូទៅ', 'General');
+      const sb = bucket.setupNet.get(setupKey) ?? { count: 0, wins: 0, net: 0 };
+      sb.count += 1;
+      if (net > 0) sb.wins += 1;
+      sb.net += net;
+      bucket.setupNet.set(setupKey, sb);
+    }
+
+    interface TopCombo {
+      sessionLabel: string;
+      setup: string;
+      net: number;
+      winRate: number;
+      count: number;
+    }
+    let topCombo: TopCombo | null = null;
+    const rows = [];
+
+    for (const r of sMap.values()) {
+      if (r.count === 0) continue;
+      const meta = sessionMeta[r.session];
+      const sortedSetups = Array.from(r.setupNet.entries()).sort((a, b) => b[1].net - a[1].net);
+      const topSetup = sortedSetups[0];
+      if (topSetup && (!topCombo || topSetup[1].net > topCombo.net)) {
+        topCombo = {
+          sessionLabel: t(meta.labelKm, meta.labelEn),
+          setup: topSetup[0],
+          net: topSetup[1].net,
+          winRate: topSetup[1].count > 0 ? (topSetup[1].wins / topSetup[1].count) * 100 : 0,
+          count: topSetup[1].count,
+        };
+      }
+      const pf = r.grossLoss > 0 ? r.grossWin / r.grossLoss : r.grossWin > 0 ? Infinity : 0;
+      rows.push({
+        ...r,
+        label: t(meta.labelKm, meta.labelEn),
+        hours: meta.hours,
+        badgeClass: meta.badgeClass,
+        winRate: r.count > 0 ? (r.wins / r.count) * 100 : 0,
+        profitFactor: pf,
+        bestSetup: topSetup ? topSetup[0] : null,
+      });
+    }
+
+    rows.sort((a, b) => b.net - a.net);
+
+    return { sessionStats: rows, bestCombo: topCombo };
   }, [entries, t]);
 
   const { emotionStats, mistakeStats } = useMemo(() => {
@@ -314,7 +485,7 @@ export const ExtrasAndCalculator: React.FC<ExtrasAndCalculatorProps> = ({
               </div>
             </div>
 
-            <div className="space-y-2.5 max-h-60 overflow-y-auto pr-1">
+            <div className="space-y-2.5 max-h-72 overflow-y-auto pr-1">
               {setupStats.length === 0 ? (
                 <p className="text-xs text-slate-400 py-6 text-center">
                   {t('មិនទាន់មានទិន្នន័យ Setup នៅឡើយទេ', 'No setup data yet')}
@@ -322,23 +493,50 @@ export const ExtrasAndCalculator: React.FC<ExtrasAndCalculatorProps> = ({
               ) : (
                 setupStats.map((s) => {
                   const wr = s.count > 0 ? (s.wins / s.count) * 100 : 0;
+                  const pf =
+                    s.grossLoss > 0
+                      ? (s.grossWin / s.grossLoss).toFixed(2)
+                      : s.grossWin > 0
+                        ? '∞'
+                        : '0.00';
+                  const avgNet = s.count > 0 ? s.net / s.count : 0;
                   return (
                     <div
                       key={s.setup}
-                      className="flex items-center justify-between gap-3 p-3 rounded-xl bg-slate-50/80 border border-slate-200/70 text-xs"
+                      className="p-3 rounded-xl bg-slate-50/80 border border-slate-200/70 text-xs space-y-1.5"
                     >
-                      <div>
-                        <div className="font-bold text-slate-900">{s.setup}</div>
-                        <div className="text-slate-500 font-mono tabular-nums">
-                          {s.count} Trades · Win {wr.toFixed(0)}% · {s.lots.toFixed(2)} Lots
+                      <div className="flex items-center justify-between gap-3">
+                        <div className="min-w-0">
+                          <div className="font-bold text-slate-900 truncate">{s.setup}</div>
+                          <div className="text-slate-500 font-mono tabular-nums text-[11px]">
+                            {s.count} Trades ({s.wins}W/{s.losses}L) · PF {pf} · {s.lots.toFixed(2)} Lots
+                          </div>
+                        </div>
+                        <div className="text-right shrink-0">
+                          <div
+                            className={`font-mono tabular-nums font-bold text-sm ${
+                              s.net >= 0 ? 'text-emerald-600' : 'text-rose-600'
+                            }`}
+                          >
+                            {formatSignedPrimaryMoney(s.net, currency)}
+                          </div>
+                          <div className="text-[10px] font-mono text-slate-400">
+                            Avg {formatSignedPrimaryMoney(avgNet, currency)}
+                          </div>
                         </div>
                       </div>
-                      <div
-                        className={`font-mono tabular-nums font-bold text-sm ${
-                          s.net >= 0 ? 'text-emerald-600' : 'text-rose-600'
-                        }`}
-                      >
-                        {formatSignedPrimaryMoney(s.net, currency)}
+                      <div className="flex items-center gap-2">
+                        <div className="flex-1 h-1.5 rounded-full bg-slate-200 overflow-hidden">
+                          <div
+                            className={`h-full rounded-full ${
+                              wr >= 50 ? 'bg-emerald-500' : 'bg-amber-500'
+                            }`}
+                            style={{ width: `${Math.min(100, wr)}%` }}
+                          />
+                        </div>
+                        <span className="font-mono text-[10px] font-bold text-slate-600 w-10 text-right">
+                          {wr.toFixed(0)}%
+                        </span>
                       </div>
                     </div>
                   );
@@ -367,6 +565,132 @@ export const ExtrasAndCalculator: React.FC<ExtrasAndCalculatorProps> = ({
             </div>
           </div>
         </div>
+      </div>
+
+      {/* Detailed Session Performance Breakdown + Best Session x Setup Edge */}
+      <div className="bg-white rounded-2xl border border-slate-200 p-6 shadow-xs space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-3">
+            <div className="w-10 h-10 rounded-xl bg-gradient-to-br from-amber-500 to-orange-600 text-white flex items-center justify-center shrink-0">
+              <Clock className="w-5 h-5" />
+            </div>
+            <div>
+              <h2 className="text-base font-bold text-slate-900">
+                {t(
+                  'វិភាគម៉ោងទីផ្សារ XAUUSD (Session Performance Breakdown)',
+                  'XAUUSD Trading Session Performance Breakdown',
+                )}
+              </h2>
+              <p className="text-xs text-slate-500">
+                {t(
+                  'ប្រៀបធៀប Win Rate, Profit Factor និងប្រាក់ចំណេញរវាង Asian, London, Overlap និង New York',
+                  'Compare Win Rate, Profit Factor & Net P&L across Asian, London, Overlap & New York',
+                )}
+              </p>
+            </div>
+          </div>
+
+          {bestCombo && (
+            <div className="inline-flex items-center gap-2 px-3.5 py-2 rounded-xl bg-gradient-to-r from-emerald-50 to-teal-50 border border-emerald-200 text-xs">
+              <Sparkles className="w-4 h-4 text-emerald-600 shrink-0" />
+              <div>
+                <span className="text-emerald-800 font-medium">
+                  {t('គូ Session × Setup ល្អបំផុត:', 'Best Edge:')}
+                </span>{' '}
+                <strong className="text-emerald-950">
+                  {bestCombo.sessionLabel} · {bestCombo.setup}
+                </strong>{' '}
+                <span className="font-mono font-bold text-emerald-700">
+                  ({formatSignedPrimaryMoney(bestCombo.net, currency)} · {bestCombo.winRate.toFixed(0)}% WR)
+                </span>
+              </div>
+            </div>
+          )}
+        </div>
+
+        {sessionStats.length === 0 ? (
+          <p className="text-xs text-slate-400 py-8 text-center">
+            {t('មិនទាន់មានកំណត់ត្រា Trade ដើម្បីវិភាគ Session នៅឡើយទេ', 'No trade data yet for session analytics')}
+          </p>
+        ) : (
+          <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-3.5">
+            {sessionStats.map((row) => {
+              const khrSub = formatSecondaryKHR(row.net, currency);
+              const pfLabel =
+                row.profitFactor === Infinity ? '∞' : row.profitFactor.toFixed(2);
+              return (
+                <div
+                  key={row.session}
+                  className="p-4 rounded-2xl border border-slate-200/90 bg-slate-50/50 hover:bg-white transition-colors space-y-3"
+                >
+                  <div className="flex items-start justify-between gap-2">
+                    <div>
+                      <span
+                        className={`inline-flex items-center px-2 py-0.5 rounded-lg border text-[11px] font-bold ${row.badgeClass}`}
+                      >
+                        {row.label}
+                      </span>
+                      <div className="text-[11px] text-slate-400 font-mono mt-1">{row.hours}</div>
+                    </div>
+                    <div className="text-right">
+                      <div
+                        className={`text-base font-extrabold font-mono tabular-nums ${
+                          row.net >= 0 ? 'text-emerald-600' : 'text-rose-600'
+                        }`}
+                      >
+                        {formatSignedPrimaryMoney(row.net, currency)}
+                      </div>
+                      {khrSub && (
+                        <div className="text-[10px] font-mono text-slate-400">{khrSub}</div>
+                      )}
+                    </div>
+                  </div>
+
+                  <div className="space-y-1">
+                    <div className="flex items-center justify-between text-[11px]">
+                      <span className="text-slate-500">
+                        Win Rate ({row.wins}W / {row.losses}L)
+                      </span>
+                      <span className="font-mono font-bold text-slate-800">
+                        {row.winRate.toFixed(0)}%
+                      </span>
+                    </div>
+                    <div className="h-1.5 w-full rounded-full bg-slate-200 overflow-hidden">
+                      <div
+                        className={`h-full rounded-full ${
+                          row.winRate >= 50 ? 'bg-emerald-500' : 'bg-amber-500'
+                        }`}
+                        style={{ width: `${Math.min(100, row.winRate)}%` }}
+                      />
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-3 gap-2 pt-2 border-t border-slate-200/70 text-[11px] font-mono tabular-nums">
+                    <div>
+                      <span className="text-slate-400 font-sans block">Trades</span>
+                      <span className="font-bold text-slate-800">{row.count}</span>
+                    </div>
+                    <div>
+                      <span className="text-slate-400 font-sans block">PF</span>
+                      <span className="font-bold text-indigo-700">{pfLabel}</span>
+                    </div>
+                    <div>
+                      <span className="text-slate-400 font-sans block">Lots</span>
+                      <span className="font-bold text-slate-800">{row.lots.toFixed(2)}</span>
+                    </div>
+                  </div>
+
+                  {row.bestSetup && (
+                    <div className="text-[11px] text-slate-600 bg-white rounded-lg border border-slate-200/80 px-2.5 py-1.5 truncate">
+                      <span className="text-slate-400">{t('Setup ល្អ:', 'Top:')}</span>{' '}
+                      <span className="font-semibold text-slate-800">{row.bestSetup}</span>
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        )}
       </div>
 
       {/* Psychology & Mistake Analytics */}

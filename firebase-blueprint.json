@@ -25,6 +25,9 @@
         "activeAccountId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "lockPasswordHash": { "type": "string", "maxLength": 128 },
         "lockPasswordSalt": { "type": "string", "maxLength": 64 },
+        "maxTradesPerDay": { "type": "number" },
+        "autoLockMinutes": { "type": "number" },
+        "preTradeDraftIds": { "type": "array" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["ownerId", "currencyMode", "khrRate", "activeAccountId", "updatedAt"]
@@ -88,6 +91,7 @@
         "emotion": { "type": "string", "maxLength": 80 },
         "mistakeTag": { "type": "string", "maxLength": 80 },
         "chartUrl": { "type": "string", "maxLength": 500 },
+        "checklistRuleIds": { "type": "array" },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },

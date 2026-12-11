@@ -6,6 +6,7 @@ import {
   Check,
   CheckCircle2,
   ClipboardPaste,
+  Clock,
   Cloud,
   CloudOff,
   Copy,
@@ -65,6 +66,7 @@ interface CloudSyncModalProps {
     activeAccountId: string;
   };
   maxTradesPerDay: number;
+  autoLockMinutes: number;
   hasAppPassword: boolean;
   onClose: () => void;
   onClearIncomingSync: () => void;
@@ -74,6 +76,7 @@ interface CloudSyncModalProps {
   onRestoreBackup: (payload: JournalBackupPayload, mode: 'MERGE' | 'REPLACE') => Promise<void>;
   onSetAppPassword: (newPassword: string) => Promise<void>;
   onRemoveAppPassword: () => Promise<void>;
+  onChangeAutoLockMinutes: (mins: number) => void;
   onLockAppNow: () => void;
 }
 
@@ -93,6 +96,7 @@ export const CloudSyncModal: React.FC<CloudSyncModalProps> = ({
   entries,
   prefs,
   maxTradesPerDay,
+  autoLockMinutes,
   hasAppPassword,
   onClose,
   onClearIncomingSync,
@@ -102,6 +106,7 @@ export const CloudSyncModal: React.FC<CloudSyncModalProps> = ({
   onRestoreBackup,
   onSetAppPassword,
   onRemoveAppPassword,
+  onChangeAutoLockMinutes,
   onLockAppNow,
 }) => {
   const { t } = useLanguage();
@@ -210,6 +215,7 @@ export const CloudSyncModal: React.FC<CloudSyncModalProps> = ({
     entries,
     prefs,
     maxTradesPerDay,
+    autoLockMinutes,
   });
 
   const handleCopyText = async (
@@ -800,6 +806,35 @@ export const CloudSyncModal: React.FC<CloudSyncModalProps> = ({
                     </button>
                   </>
                 )}
+              </div>
+
+              <div className="pt-2.5 border-t border-amber-200/80 flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5 text-xs text-slate-700 font-medium">
+                  <Clock className="w-3.5 h-3.5 text-amber-600 shrink-0" />
+                  <span>{t('ចាក់សោស្វ័យប្រវត្តិពេលទំនេរ (Auto-Lock):', 'Auto-Lock after inactivity:')}</span>
+                </div>
+                <div className="flex flex-wrap items-center gap-1">
+                  {[
+                    { value: 0, label: t('បិទ', 'Off') },
+                    { value: 1, label: '1m' },
+                    { value: 5, label: '5m' },
+                    { value: 15, label: '15m' },
+                    { value: 30, label: '30m' },
+                  ].map((opt) => (
+                    <button
+                      key={opt.value}
+                      type="button"
+                      onClick={() => onChangeAutoLockMinutes(opt.value)}
+                      className={`px-2.5 py-1 rounded-lg text-[11px] font-bold border transition-colors cursor-pointer ${
+                        autoLockMinutes === opt.value
+                          ? 'bg-amber-600 border-amber-600 text-white'
+                          : 'bg-white border-amber-200 text-slate-700 hover:bg-amber-100/60'
+                      }`}
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
+                </div>
               </div>
             </form>
           </div>
