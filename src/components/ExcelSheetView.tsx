@@ -1,11 +1,13 @@
 import React, { useMemo, useRef, useState } from 'react';
 import {
   ArrowUpDown,
+  Camera,
   CheckCircle2,
   Download,
   ExternalLink,
   FileSpreadsheet,
   Image as ImageIcon,
+  Loader2,
   Pencil,
   Plus,
   Search,
@@ -40,6 +42,7 @@ import {
   getTodayISO,
 } from '../utils/tradingMath';
 import { MTParseResult, parseMTReportFile } from '../utils/mtImporter';
+import { scanMTScreenshots } from '../utils/mtScreenshotClient';
 import { NumberInput } from './NumberInput';
 import { useLanguage } from '../contexts/LanguageContext';
 
@@ -80,11 +83,13 @@ export const ExcelSheetView: React.FC<ExcelSheetViewProps> = ({
   const [sortKey, setSortKey] = useState<SortKey>('date');
   const [sortAsc, setSortAsc] = useState(false);
   const [importMsg, setImportMsg] = useState<string | null>(null);
+  const [isScanningPhoto, setIsScanningPhoto] = useState(false);
   const [mtPreview, setMtPreview] = useState<MTParseResult | null>(null);
   const [includeOtherSymbols, setIncludeOtherSymbols] = useState(false);
   const [includeMtCashflow, setIncludeMtCashflow] = useState(true);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const mtInputRef = useRef<HTMLInputElement>(null);
+  const mtPhotoInputRef = useRef<HTMLInputElement>(null);
 
   const screenshotMap = useMemo(() => getScreenshotMap(), [entries]);
 
@@ -251,6 +256,47 @@ export const ExcelSheetView: React.FC<ExcelSheetViewProps> = ({
     }
   };
 
+  const handleMtPhotoSelect = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const files = Array.from(e.target.files || []);
+    e.target.value = '';
+    if (files.length === 0) return;
+
+    setIsScanningPhoto(true);
+    setImportMsg(null);
+    setMtPreview(null);
+    try {
+      const result = await scanMTScreenshots(files, activeAccountId);
+      const totalFound =
+        result.xauusdEntries.length +
+        result.otherTradeEntries.length +
+        result.cashflowEntries.length;
+      if (totalFound === 0) {
+        setImportMsg(
+          t(
+            'រកមិនឃើញកំណត់ត្រា Trade ក្នុងរូបភាព Screenshot នេះទេ។ សូមប្រើរូបភាពផ្ទាំង History នៃ MT4/MT5 ដែលមើលច្បាស់។',
+            'No trades found in the screenshot(s). Please upload a clear MT4/MT5 History screenshot.',
+          ),
+        );
+        setTimeout(() => setImportMsg(null), 5500);
+        return;
+      }
+      setIncludeOtherSymbols(result.xauusdEntries.length === 0 && result.otherTradeEntries.length > 0);
+      setIncludeMtCashflow(result.cashflowEntries.length > 0);
+      setMtPreview(result);
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : '';
+      setImportMsg(
+        t(
+          `មិនអាចស្កេនរូបភាព MT5 បានទេ${detail ? `: ${detail}` : '។'}`,
+          `Failed to scan MT5 screenshot${detail ? `: ${detail}` : '.'}`,
+        ),
+      );
+      setTimeout(() => setImportMsg(null), 6500);
+    } finally {
+      setIsScanningPhoto(false);
+    }
+  };
+
   const handleConfirmMtImport = () => {
     if (!mtPreview) return;
     const existingIds = new Set(allEntries.map((item) => item.id));
@@ -333,6 +379,30 @@ export const ExcelSheetView: React.FC<ExcelSheetViewProps> = ({
           </button>
 
           <button
+            onClick={() => mtPhotoInputRef.current?.click()}
+            disabled={isScanningPhoto}
+            title={t('ថតឬជ្រើសរូប Screenshot MT4/MT5 លើទូរស័ព្ទ (រហូតដល់ 5 រូប)', 'Upload up to 5 MT4/MT5 History screenshots')}
+            className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-semibold text-white bg-gradient-to-r from-amber-500 to-orange-600 hover:opacity-95 transition-opacity whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-60 shadow-xs"
+          >
+            {isScanningPhoto ? (
+              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+            ) : (
+              <Camera className="w-3.5 h-3.5" />
+            )}
+            {isScanningPhoto
+              ? t('កំពុងអានរូប MT5...', 'Scanning MT5...')
+              : t('ស្កេនរូប MT5', 'Scan MT5 Photo')}
+          </button>
+          <input
+            ref={mtPhotoInputRef}
+            type="file"
+            accept="image/*"
+            multiple
+            onChange={handleMtPhotoSelect}
+            className="hidden"
+          />
+
+          <button
             onClick={() => mtInputRef.current?.click()}
             className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-semibold text-teal-800 bg-teal-50 border border-teal-300 hover:bg-teal-100 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
           >
@@ -411,15 +481,55 @@ export const ExcelSheetView: React.FC<ExcelSheetViewProps> = ({
                     onChange={(e) => setIncludeMtCashflow(e.target.checked)}
                     className="rounded border-teal-300 text-teal-600"
                   />
-                  <span>
-                    {t(
-                      `រួមបញ្ចូលដាក់/ដកប្រាក់ (${mtPreview.cashflowEntries.length})`,
-                      `Include deposits/withdrawals (${mtPreview.cashflowEntries.length})`,
+                    <span>
+                      {t(
+                        `រួមបញ្ចូលដាក់/ដកប្រាក់ (${mtPreview.cashflowEntries.length})`,
+                        `Include deposits/withdrawals (${mtPreview.cashflowEntries.length})`,
+                      )}
+                    </span>
+                  </label>
+                )}
+              </div>
+              {(() => {
+                const sampleRows = [
+                  ...mtPreview.xauusdEntries,
+                  ...(includeOtherSymbols ? mtPreview.otherTradeEntries : []),
+                  ...(includeMtCashflow ? mtPreview.cashflowEntries : []),
+                ];
+                if (sampleRows.length === 0) return null;
+                return (
+                  <div className="flex flex-wrap items-center gap-1.5 pt-1">
+                    {sampleRows.slice(0, 5).map((row) => {
+                      const net = getNetAmount(row);
+                      return (
+                        <span
+                          key={row.id}
+                          className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-lg bg-white border border-teal-200/80 text-[11px] font-mono text-slate-700"
+                        >
+                          <span>{row.date}</span>
+                          <span className="font-bold">
+                            {row.category === EntryCategory.TRADE
+                              ? `${row.direction} ${row.lotSize.toFixed(2)}`
+                              : row.category}
+                          </span>
+                          <span
+                            className={`font-bold ${
+                              net >= 0 ? 'text-emerald-600' : 'text-rose-600'
+                            }`}
+                          >
+                            {formatSignedPrimaryMoney(net, currency)}
+                          </span>
+                        </span>
+                      );
+                    })}
+                    {sampleRows.length > 5 && (
+                      <span className="text-[11px] font-semibold text-teal-800">
+                        +{sampleRows.length - 5} {t('ទៀត', 'more')}
+                      </span>
                     )}
-                  </span>
-                </label>
-              )}
-            </div>
+                  </div>
+                );
+              })()}
           </div>
 
           <div className="flex items-center gap-2 shrink-0">
