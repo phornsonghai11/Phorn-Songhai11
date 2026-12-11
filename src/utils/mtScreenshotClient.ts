@@ -75,8 +75,8 @@ async function preprocessScreenshotForOCR(file: File): Promise<HTMLCanvasElement
     image.src = dataUrl;
   });
 
-  // Upscale mobile screenshots to improve decimal dot & minus sign recognition
-  const scale = img.width < 1200 ? 2 : 1;
+  // Only upscale genuinely low-res images; HD mobile screenshots (800px+) are sharper at native 1x
+  const scale = img.width < 750 ? 2 : 1;
   const maxDim = 2600;
   let width = Math.round(img.width * scale);
   let height = Math.round(img.height * scale);
@@ -92,6 +92,8 @@ async function preprocessScreenshotForOCR(file: File): Promise<HTMLCanvasElement
   const ctx = canvas.getContext('2d');
   if (!ctx) throw new Error('Canvas unavailable');
 
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = 'high';
   ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
 
   // Measure average brightness to detect dark-mode vs light-mode MT5 screenshots
@@ -105,10 +107,10 @@ async function preprocessScreenshotForOCR(file: File): Promise<HTMLCanvasElement
   const avgLuma = sumLuma / sampleCount;
   const isDarkMode = avgLuma < 128;
 
-  // Use max/min RGB channel instead of weighted luma so red loss numbers (-109.30)
-  // and blue buy text stay pure dark black on white instead of washing out to pale gray.
-  const contrast = 1.35;
-  const pivot = 140;
+  // Use max/min RGB channel so red loss numbers (-109.30) and blue buy text stay crisp dark on white,
+  // with gentle pivot=190 & contrast=1.22 so anti-aliased 1 vs 7 stroke edges remain undistorted.
+  const contrast = 1.22;
+  const pivot = 190;
 
   for (let i = 0; i < d.length; i += 4) {
     const r = d[i];
@@ -459,6 +461,142 @@ function parseVisualLinesToResults(
   return { xauusdEntries, otherTradeEntries, cashflowEntries, skippedRows };
 }
 
+interface RecognizedSymbolLike {
+  text?: string;
+  confidence?: number;
+  bbox?: { x0: number; y0: number; x1: number; y1: number };
+}
+
+interface RecognizedWordLike {
+  text?: string;
+  confidence?: number;
+  bbox?: { x0: number; y0: number; x1: number; y1: number };
+  symbols?: RecognizedSymbolLike[];
+}
+
+function disambiguateOneAndSevenSymbol(
+  sym: RecognizedSymbolLike,
+  medianWideDigitWidth: number,
+  pixels: Uint8ClampedArray,
+  canvasWidth: number,
+  canvasHeight: number,
+): string {
+  const ch = String(sym.text || '');
+  if ((ch !== '1' && ch !== '7') || !sym.bbox) return ch;
+
+  const x0 = Math.max(0, Math.floor(sym.bbox.x0));
+  const y0 = Math.max(0, Math.floor(sym.bbox.y0));
+  const x1 = Math.min(canvasWidth, Math.ceil(sym.bbox.x1));
+  const y1 = Math.min(canvasHeight, Math.ceil(sym.bbox.y1));
+  const w = x1 - x0;
+  const h = y1 - y0;
+  if (w < 3 || h < 10) return ch;
+
+  const wh = w / h;
+  const relW = medianWideDigitWidth > 0 ? w / medianWideDigitWidth : 0;
+
+  // Analyze dark-ink geometry on white-background preprocessed canvas
+  const topEnd = y0 + Math.max(2, Math.floor(h * 0.24));
+  const botStart = y0 + Math.floor(h * 0.72);
+  let topInkSum = 0;
+  let topXWeighted = 0;
+  let topColsHit = 0;
+  for (let x = x0; x < x1; x++) {
+    let colMaxInk = 0;
+    for (let y = y0; y < topEnd; y++) {
+      const gray = pixels[(y * canvasWidth + x) * 4];
+      const ink = Math.max(0, 210 - gray) / 210;
+      if (ink > colMaxInk) colMaxInk = ink;
+      topInkSum += ink;
+      topXWeighted += ink * ((x - x0 + 0.5) / w);
+    }
+    if (colMaxInk > 0.22) topColsHit += 1;
+  }
+
+  let botInkSum = 0;
+  let botXWeighted = 0;
+  let botLeftInk = 0;
+  let botLeftCount = 0;
+  let botRightInk = 0;
+  let botRightCount = 0;
+  for (let x = x0; x < x1; x++) {
+    const nx = (x - x0 + 0.5) / w;
+    for (let y = botStart; y < y1; y++) {
+      const gray = pixels[(y * canvasWidth + x) * 4];
+      const ink = Math.max(0, 210 - gray) / 210;
+      botInkSum += ink;
+      botXWeighted += ink * nx;
+      if (nx < 0.52) {
+        botLeftInk += ink;
+        botLeftCount += 1;
+      } else if (nx >= 0.58) {
+        botRightInk += ink;
+        botRightCount += 1;
+      }
+    }
+  }
+
+  if (topInkSum <= 0.05 || botInkSum <= 0.05) return ch;
+
+  const topXCenter = topXWeighted / topInkSum;
+  const botXCenter = botXWeighted / botInkSum;
+  const topSpanRatio = topColsHit / w;
+  const botLeftAvg = botLeftCount > 0 ? botLeftInk / botLeftCount : 0;
+  const botRightAvg = botRightCount > 0 ? botRightInk / botRightCount : 0;
+
+  if (ch === '7') {
+    const isNarrowLikeOne = wh <= 0.42 || (relW > 0 && relW <= 0.7);
+    const stemOnRightLikeOne =
+      botXCenter >= topXCenter - 0.03 || botRightAvg >= botLeftAvg * 1.1;
+    if (isNarrowLikeOne && stemOnRightLikeOne) {
+      return '1';
+    }
+  } else {
+    const isWideLikeSeven = wh >= 0.47 && (relW === 0 || relW >= 0.8);
+    const slantedSevenShape =
+      topSpanRatio >= 0.72 &&
+      botXCenter <= topXCenter - 0.09 &&
+      botLeftAvg > botRightAvg * 1.25;
+    if (isWideLikeSeven && slantedSevenShape) {
+      return '7';
+    }
+  }
+
+  return ch;
+}
+
+function correctNumericWordOneSeven(
+  word: RecognizedWordLike,
+  lineWideMedianW: number,
+  pixels: Uint8ClampedArray | null,
+  canvasWidth: number,
+  canvasHeight: number,
+): string {
+  const rawText = String(word.text || '').trim();
+  if (!pixels || !rawText || !/[17]/.test(rawText) || !/^[0-9.,:+-]+$/.test(rawText)) {
+    return rawText;
+  }
+  const syms = word.symbols || [];
+  if (syms.length === 0 || syms.map((s) => String(s.text || '')).join('') !== rawText) {
+    return rawText;
+  }
+
+  const wordWideWidths = syms
+    .filter((s) => /[02345689]/.test(String(s.text || '')) && s.bbox)
+    .map((s) => (s.bbox?.x1 ?? 0) - (s.bbox?.x0 ?? 0))
+    .filter((w) => w > 0)
+    .sort((a, b) => a - b);
+
+  const medW =
+    wordWideWidths.length > 0
+      ? wordWideWidths[Math.floor(wordWideWidths.length / 2)]
+      : lineWideMedianW;
+
+  return syms
+    .map((s) => disambiguateOneAndSevenSymbol(s, medW, pixels, canvasWidth, canvasHeight))
+    .join('');
+}
+
 function extractVisualLinesFromRecognition(
   data: {
     text?: string;
@@ -466,16 +604,17 @@ function extractVisualLinesFromRecognition(
       paragraphs?: Array<{
         lines?: Array<{
           text?: string;
-          words?: Array<{
-            text?: string;
-            bbox?: { x0: number; y0: number; x1: number; y1: number };
-          }>;
+          words?: RecognizedWordLike[];
         }>;
       }>;
     }> | null;
   },
-  imageWidth: number,
+  canvas: HTMLCanvasElement,
 ): OCRVisualLine[] {
+  const imageWidth = canvas.width;
+  const imageHeight = canvas.height;
+  const ctx = canvas.getContext('2d');
+  const pixels = ctx ? ctx.getImageData(0, 0, imageWidth, imageHeight).data : null;
   const visualLines: OCRVisualLine[] = [];
 
   if (Array.isArray(data.blocks) && data.blocks.length > 0) {
@@ -485,15 +624,37 @@ function extractVisualLinesFromRecognition(
           const lineText = String(line.text || '').trim();
           if (!lineText) continue;
 
-          const words = [...(line.words || [])]
+          const rawWords = [...(line.words || [])]
             .filter((w) => String(w.text || '').trim().length > 0)
             .sort((a, b) => (a.bbox?.x0 ?? 0) - (b.bbox?.x0 ?? 0));
+
+          const lineWideWidths = rawWords
+            .flatMap((w) => w.symbols || [])
+            .filter((s) => /[02345689]/.test(String(s.text || '')) && s.bbox)
+            .map((s) => (s.bbox?.x1 ?? 0) - (s.bbox?.x0 ?? 0))
+            .filter((w) => w > 0)
+            .sort((a, b) => a - b);
+          const lineWideMedianW =
+            lineWideWidths.length > 0
+              ? lineWideWidths[Math.floor(lineWideWidths.length / 2)]
+              : 0;
+
+          const words = rawWords.map((w) => ({
+            bbox: w.bbox,
+            text: correctNumericWordOneSeven(w, lineWideMedianW, pixels, imageWidth, imageHeight),
+          }));
+
+          const correctedLineText =
+            words.length > 0 ? words.map((w) => w.text).join(' ') : lineText;
 
           if (words.length > 0 && imageWidth > 0) {
             const firstX0 = words[0].bbox?.x0 ?? 0;
             if (firstX0 >= imageWidth * 0.58) {
-              const allText = words.map((w) => String(w.text || '').trim()).join(' ');
-              visualLines.push({ text: lineText, leftText: '', rightText: allText });
+              visualLines.push({
+                text: correctedLineText,
+                leftText: '',
+                rightText: words.map((w) => w.text).join(' '),
+              });
               continue;
             }
 
@@ -510,18 +671,18 @@ function extractVisualLinesFromRecognition(
             }
 
             if (bestGapIdx !== -1) {
-              const leftWords = words.slice(0, bestGapIdx + 1).map((w) => String(w.text || '').trim());
-              const rightWords = words.slice(bestGapIdx + 1).map((w) => String(w.text || '').trim());
+              const leftWords = words.slice(0, bestGapIdx + 1).map((w) => w.text);
+              const rightWords = words.slice(bestGapIdx + 1).map((w) => w.text);
               visualLines.push({
-                text: lineText,
+                text: correctedLineText,
                 leftText: leftWords.join(' '),
                 rightText: rightWords.join(' '),
               });
             } else {
-              visualLines.push({ text: lineText, leftText: lineText, rightText: '' });
+              visualLines.push({ text: correctedLineText, leftText: correctedLineText, rightText: '' });
             }
           } else {
-            visualLines.push({ text: lineText, leftText: lineText, rightText: '' });
+            visualLines.push({ text: correctedLineText, leftText: correctedLineText, rightText: '' });
           }
         }
       }
@@ -561,6 +722,8 @@ export async function scanMTScreenshots(
   });
 
   try {
+    await worker.setParameters({ user_defined_dpi: '300' });
+
     const allXauusd: TradingEntry[] = [];
     const allOther: TradingEntry[] = [];
     const allCashflow: TradingEntry[] = [];
@@ -569,7 +732,7 @@ export async function scanMTScreenshots(
     for (let i = 0; i < selected.length; i++) {
       const canvas = await preprocessScreenshotForOCR(selected[i]);
       const { data } = await worker.recognize(canvas, {}, { blocks: true, text: true });
-      const visualLines = extractVisualLinesFromRecognition(data, canvas.width);
+      const visualLines = extractVisualLinesFromRecognition(data, canvas);
       const parsed = parseVisualLinesToResults(visualLines, activeAccountId, i);
       allXauusd.push(...parsed.xauusdEntries);
       allOther.push(...parsed.otherTradeEntries);
