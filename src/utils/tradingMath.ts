@@ -1295,7 +1295,16 @@ export function exportToCSV(entries: TradingEntry[], startingCapital: number) {
 export function getEntryFingerprint(entry: TradingEntry): string {
   const lot = (Number(entry.lotSize) || 0).toFixed(2);
   const net = getNetAmount(entry).toFixed(2);
-  return `${entry.date}|${entry.category}|${entry.direction}|${lot}|${net}`;
+  const base = `${entry.date}|${entry.category}|${entry.direction}|${lot}|${net}`;
+  if (
+    typeof entry.entryPrice === 'number' &&
+    entry.entryPrice > 0 &&
+    typeof entry.exitPrice === 'number' &&
+    entry.exitPrice > 0
+  ) {
+    return `${base}|${entry.entryPrice.toFixed(2)}|${entry.exitPrice.toFixed(2)}`;
+  }
+  return base;
 }
 
 export function filterNonDuplicateEntries(

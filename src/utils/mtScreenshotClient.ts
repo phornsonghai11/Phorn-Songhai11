@@ -34,7 +34,6 @@ function normalizeNumberToken(raw: string): number {
     .replace(/O/g, '0');
   if (!str) return 0;
 
-  // Handle comma decimal vs thousands separator
   if (str.includes(',') && !str.includes('.')) {
     const parts = str.split(',');
     if (parts.length === 2 && parts[1].length <= 3) {
@@ -50,8 +49,12 @@ function normalizeNumberToken(raw: string): number {
 }
 
 function normalizeSymbolToken(raw: string): string {
-  const cleaned = raw.trim().toUpperCase().replace(/[^A-Z0-9._-]/g, '');
-  if (/^XAU[A-Z0-9]{2,4}$/.test(cleaned) || cleaned.includes('XAUVSD') || cleaned.includes('XAUU5D')) {
+  const cleaned = raw
+    .trim()
+    .toUpperCase()
+    .replace(/[¢€]/g, 'C')
+    .replace(/[^A-Z0-9._-]/g, '');
+  if (/^XAU[A-Z0-9]{2,5}$/.test(cleaned) || cleaned.includes('XAUVSD') || cleaned.includes('XAUU5D')) {
     return cleaned.replace('XAUVSD', 'XAUUSD').replace('XAUU5D', 'XAUUSD');
   }
   return cleaned || 'XAUUSD';
@@ -91,7 +94,7 @@ async function preprocessScreenshotForOCR(file: File): Promise<HTMLCanvasElement
 
   ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
 
-  // Measure average brightness to auto-invert dark-mode MT5 screenshots
+  // Measure average brightness to detect dark-mode vs light-mode MT5 screenshots
   const imgData = ctx.getImageData(0, 0, canvas.width, canvas.height);
   const d = imgData.data;
   let sumLuma = 0;
@@ -102,15 +105,17 @@ async function preprocessScreenshotForOCR(file: File): Promise<HTMLCanvasElement
   const avgLuma = sumLuma / sampleCount;
   const isDarkMode = avgLuma < 128;
 
-  const contrast = 1.3;
-  const intercept = 128 * (1 - contrast);
+  // Use max/min RGB channel instead of weighted luma so red loss numbers (-109.30)
+  // and blue buy text stay pure dark black on white instead of washing out to pale gray.
+  const contrast = 1.35;
+  const pivot = 140;
 
   for (let i = 0; i < d.length; i += 4) {
-    let luma = 0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2];
-    if (isDarkMode) {
-      luma = 255 - luma;
-    }
-    const enhanced = Math.min(255, Math.max(0, luma * contrast + intercept));
+    const r = d[i];
+    const g = d[i + 1];
+    const b = d[i + 2];
+    const val = isDarkMode ? 255 - Math.max(r, g, b) : Math.min(r, g, b);
+    const enhanced = Math.min(255, Math.max(0, (val - pivot) * contrast + pivot));
     d[i] = enhanced;
     d[i + 1] = enhanced;
     d[i + 2] = enhanced;
@@ -121,27 +126,46 @@ async function preprocessScreenshotForOCR(file: File): Promise<HTMLCanvasElement
 }
 
 const SUMMARY_LINE_RE =
-  /^(profit|deposit|withdrawal|credit|swap|commission|balance|trades|positions|orders|deals)\s*[:]/i;
+  /^(profit|deposit|withdrawal|credit|swap|commission|balance|trades|positions|orders|deals)\b\s*(?::|(?![\s\S]*\d{4}[.\-/]\d{1,2}[.\-/]\d{1,2})[+-−–—\d\s.,]*$)/i;
 const TRADE_ANCHOR_RE =
-  /\b([A-Z]{4,10}(?:[._-][A-Z0-9]{1,5})?)\b[,\s]+(buy|sell)\b(?:\s+(?:in|out))?[,\s]+([0-9O]+(?:[.,][0-9]+)?)/i;
+  /\b([A-Z]{4,10}[a-z0-9¢€]{0,4}(?:[._-][A-Z0-9]{1,5})?)[,\s]+(buy|sell)\b(?:\s+(?:in|out))?[,\s]+([0-9O]+(?:[.,][0-9O]+)?)/i;
 const BALANCE_ANCHOR_RE = /^(balance|deposit|withdrawal)\b(?![\s]*:)/i;
 const DATE_TIME_RE =
   /(\d{4})[.\-/](\d{1,2})[.\-/](\d{1,2})(?:[T\s]+(\d{1,2}):(\d{2})(?::\d{2})?)?/;
-const PRICE_ARROW_RE =
-  /(\d{1,5}[.,]\d{1,5})\s*(?:->|→|=>|»|›|>|~|=|to|\s[-–—]\s|[-–—])\s*(\d{1,5}[.,]\d{1,5})/;
-const PRICE_LOOSE_PAIR_RE =
-  /(?<![+-])(\d{2,5}[.,]\d{1,5})\s+(?:[^0-9+\-\s]{1,3}\s+)?(?<![+-])(\d{2,5}[.,]\d{1,5})/;
 
-function extractEntryExitPrices(blockLines: string[]): {
+// Supports optional space thousands separator in prices, e.g. "4 519.16 -> 4 530.20"
+const PRICE_NUM_PART = '(\\d{1,3}(?:[ \\u00A0]\\d{3})*[.,]\\d{1,5}|\\d{1,5}[.,]\\d{1,5})';
+const PRICE_ARROW_RE = new RegExp(
+  `${PRICE_NUM_PART}\\s*(?:->|→|=>|»|›|>|~|=|to|\\s[-–—]\\s|[-–—])\\s*${PRICE_NUM_PART}`,
+);
+const PRICE_LOOSE_PAIR_RE = new RegExp(
+  `(?<![+-])${PRICE_NUM_PART}\\s+(?:[^0-9+\\-\\s]{1,3}\\s+)?(?<![+-])${PRICE_NUM_PART}`,
+);
+
+interface OCRVisualLine {
+  text: string;
+  leftText: string;
+  rightText: string;
+}
+
+function normalizeOCRLineText(raw: string): string {
+  return raw
+    .trim()
+    .replace(/[−–]\s*(?=\d)/g, '-')
+    .replace(/^[−–]\s+(?=\d)/, '-');
+}
+
+function extractEntryExitPrices(blockLines: OCRVisualLine[]): {
   entryPrice: number;
   exitPrice: number;
   matchedSlice: string;
 } {
   for (const ln of blockLines) {
-    if (SUMMARY_LINE_RE.test(ln)) continue;
-    if (/^(s\s*\/\s*l|t\s*\/\s*p|sl|tp|comm|swap|id|order)/i.test(ln)) continue;
+    const candidate = ln.leftText || ln.text;
+    if (SUMMARY_LINE_RE.test(candidate)) continue;
+    if (/^(s\s*\/\s*l|t\s*\/\s*p|sl|tp|comm|swap|id|order)/i.test(candidate)) continue;
 
-    const withoutDt = ln.replace(DATE_TIME_RE, ' ');
+    const withoutDt = candidate.replace(DATE_TIME_RE, ' ');
     const arrowMatch = withoutDt.match(PRICE_ARROW_RE);
     if (arrowMatch) {
       const p1 = Number(normalizeNumberToken(arrowMatch[1]).toFixed(5));
@@ -165,7 +189,6 @@ function extractEntryExitPrices(blockLines: string[]): {
 }
 
 function extractTrailingMoneyValues(line: string, priceSliceToStrip = ''): number[] {
-  // Remove date/time, price range, and trade anchor first so we don't confuse prices/dates with P&L
   let cleaned = line
     .replace(DATE_TIME_RE, ' ')
     .replace(PRICE_ARROW_RE, ' ')
@@ -174,52 +197,65 @@ function extractTrailingMoneyValues(line: string, priceSliceToStrip = ''): numbe
     cleaned = cleaned.replace(priceSliceToStrip, ' ');
   }
 
-  const matches = cleaned.match(/[+-−–]?\s*\d{1,3}(?:[ \u00A0]\d{3})*(?:[.,]\d{2})|[+-−–]?\s*\d+[.,]\d{2}/g);
+  const matches = cleaned.match(
+    /[+-−–]?\s*\d{1,3}(?:[ \u00A0]\d{3})*(?:[.,]\d{2})|[+-−–]?\s*\d+[.,]\d{2}/g,
+  );
   if (!matches) return [];
   return matches.map(normalizeNumberToken).filter((n) => Number.isFinite(n));
 }
 
-function parseOCRTextToResults(
-  fullText: string,
+function isSamePrice(value: number, entryPrice: number, exitPrice: number): boolean {
+  if (entryPrice > 0 && Math.abs(value - entryPrice) < 0.02) return true;
+  if (exitPrice > 0 && Math.abs(value - exitPrice) < 0.02) return true;
+  return false;
+}
+
+function parseVisualLinesToResults(
+  visualLines: OCRVisualLine[],
   activeAccountId: string,
+  imageIndex: number,
 ): {
   xauusdEntries: TradingEntry[];
   otherTradeEntries: TradingEntry[];
   cashflowEntries: TradingEntry[];
   skippedRows: number;
 } {
-  const lines = fullText
-    .split(/\r?\n/)
-    .map((l) => l.trim().replace(/[−–]/g, '-'))
-    .filter((l) => l.length > 0);
-
   interface RawBlock {
     kind: 'TRADE' | 'BALANCE';
-    lines: string[];
+    lines: OCRVisualLine[];
   }
 
   const blocks: RawBlock[] = [];
   let current: RawBlock | null = null;
 
-  for (const line of lines) {
-    if (SUMMARY_LINE_RE.test(line)) {
+  for (const rawLine of visualLines) {
+    const lineText = normalizeOCRLineText(rawLine.text);
+    if (!lineText) continue;
+
+    const line: OCRVisualLine = {
+      text: lineText,
+      leftText: normalizeOCRLineText(rawLine.leftText),
+      rightText: normalizeOCRLineText(rawLine.rightText),
+    };
+
+    if (SUMMARY_LINE_RE.test(line.text)) {
       current = null;
       continue;
     }
 
-    if (TRADE_ANCHOR_RE.test(line)) {
+    if (TRADE_ANCHOR_RE.test(line.text)) {
       if (current) blocks.push(current);
       current = { kind: 'TRADE', lines: [line] };
       continue;
     }
 
-    if (BALANCE_ANCHOR_RE.test(line)) {
+    if (BALANCE_ANCHOR_RE.test(line.text)) {
       if (current) blocks.push(current);
       current = { kind: 'BALANCE', lines: [line] };
       continue;
     }
 
-    if (current && current.lines.length < 4) {
+    if (current && current.lines.length < 7) {
       current.lines.push(line);
     }
   }
@@ -233,7 +269,7 @@ function parseOCRTextToResults(
   const fallbackDate = getTodayISO();
 
   blocks.forEach((block, idx) => {
-    const joined = block.lines.join(' \n ');
+    const joined = block.lines.map((l) => l.text).join(' \n ');
 
     // Date & Hour
     const dtMatch = joined.match(DATE_TIME_RE);
@@ -250,10 +286,20 @@ function parseOCRTextToResults(
     }
 
     if (block.kind === 'BALANCE') {
-      const anchorMatch = block.lines[0].match(BALANCE_ANCHOR_RE);
+      // Summary lines have no date; real Balance/Deposit/Withdrawal entries always carry YYYY.MM.DD
+      if (!dtMatch) {
+        skippedRows += 1;
+        return;
+      }
+      const anchorMatch = block.lines[0].text.match(BALANCE_ANCHOR_RE);
       const kindWord = (anchorMatch?.[1] || 'balance').toLowerCase();
-      const nums = extractTrailingMoneyValues(block.lines.join(' '));
-      const amount = nums[nums.length - 1] ?? 0;
+
+      const rightNums = block.lines.flatMap((l) => extractTrailingMoneyValues(l.rightText));
+      const allNums =
+        rightNums.length > 0
+          ? rightNums
+          : extractTrailingMoneyValues(block.lines.map((l) => l.text).join(' '));
+      const amount = allNums[allNums.length - 1] ?? 0;
       if (amount === 0) {
         skippedRows += 1;
         return;
@@ -286,7 +332,7 @@ function parseOCRTextToResults(
     }
 
     // TRADE block
-    const anchor = block.lines[0].match(TRADE_ANCHOR_RE);
+    const anchor = block.lines[0].text.match(TRADE_ANCHOR_RE);
     if (!anchor) {
       skippedRows += 1;
       return;
@@ -303,24 +349,42 @@ function parseOCRTextToResults(
     let commission = 0;
     let swap = 0;
     for (const ln of block.lines) {
-      if (/comm/i.test(ln)) {
-        const vals = extractTrailingMoneyValues(ln, matchedSlice);
+      if (/comm/i.test(ln.text)) {
+        const vals = extractTrailingMoneyValues(ln.rightText || ln.text, matchedSlice);
         if (vals.length > 0) commission = vals[vals.length - 1];
-      } else if (/swap/i.test(ln)) {
-        const vals = extractTrailingMoneyValues(ln, matchedSlice);
+      } else if (/swap/i.test(ln.text)) {
+        const vals = extractTrailingMoneyValues(ln.rightText || ln.text, matchedSlice);
         if (vals.length > 0) swap = vals[vals.length - 1];
       }
     }
 
-    // Extract Profit: scan lines skipping commission/swap/SL/TP lines
-    const profitCandidates: number[] = [];
-    for (const ln of block.lines) {
-      if (/^(s\s*\/\s*l|t\s*\/\s*p|sl|tp|comm|swap|id|order)/i.test(ln)) continue;
-      const vals = extractTrailingMoneyValues(ln, matchedSlice);
-      for (const v of vals) {
-        profitCandidates.push(v);
+    // Prefer 2D right-aligned column values so left-column prices can NEVER be mistaken for P&L
+    const rightProfitCandidates: number[] = [];
+    const fallbackProfitCandidates: number[] = [];
+
+    for (let li = 0; li < block.lines.length; li++) {
+      const ln = block.lines[li];
+      if (/^(s\s*\/\s*l|t\s*\/\s*p|sl|tp|comm|swap|id|order)/i.test(ln.text)) continue;
+
+      if (ln.rightText) {
+        const rVals = extractTrailingMoneyValues(ln.rightText, matchedSlice);
+        for (const v of rVals) {
+          if (!isSamePrice(v, entryPrice, exitPrice)) {
+            rightProfitCandidates.push(v);
+          }
+        }
+      }
+
+      const fVals = extractTrailingMoneyValues(ln.text, matchedSlice);
+      for (const v of fVals) {
+        if (!isSamePrice(v, entryPrice, exitPrice)) {
+          fallbackProfitCandidates.push(v);
+        }
       }
     }
+
+    const profitCandidates =
+      rightProfitCandidates.length > 0 ? rightProfitCandidates : fallbackProfitCandidates;
 
     if (profitCandidates.length === 0) {
       skippedRows += 1;
@@ -362,7 +426,7 @@ function parseOCRTextToResults(
       `mt-img-${date}-${symbol}-${direction}-${Math.round(lotSize * 100)}-${Math.round(entryPrice * 100)}-${Math.round(profit * 100)}`,
       'mt-img',
     );
-    const id = seenIds.has(baseId) ? `${baseId}-${idx}` : baseId;
+    const id = seenIds.has(baseId) ? `${baseId}-${imageIndex}-${idx}` : baseId;
     seenIds.add(id);
 
     const entry: TradingEntry = {
@@ -395,6 +459,87 @@ function parseOCRTextToResults(
   return { xauusdEntries, otherTradeEntries, cashflowEntries, skippedRows };
 }
 
+function extractVisualLinesFromRecognition(
+  data: {
+    text?: string;
+    blocks?: Array<{
+      paragraphs?: Array<{
+        lines?: Array<{
+          text?: string;
+          words?: Array<{
+            text?: string;
+            bbox?: { x0: number; y0: number; x1: number; y1: number };
+          }>;
+        }>;
+      }>;
+    }> | null;
+  },
+  imageWidth: number,
+): OCRVisualLine[] {
+  const visualLines: OCRVisualLine[] = [];
+
+  if (Array.isArray(data.blocks) && data.blocks.length > 0) {
+    for (const block of data.blocks) {
+      for (const para of block.paragraphs || []) {
+        for (const line of para.lines || []) {
+          const lineText = String(line.text || '').trim();
+          if (!lineText) continue;
+
+          const words = [...(line.words || [])]
+            .filter((w) => String(w.text || '').trim().length > 0)
+            .sort((a, b) => (a.bbox?.x0 ?? 0) - (b.bbox?.x0 ?? 0));
+
+          if (words.length > 0 && imageWidth > 0) {
+            const firstX0 = words[0].bbox?.x0 ?? 0;
+            if (firstX0 >= imageWidth * 0.58) {
+              const allText = words.map((w) => String(w.text || '').trim()).join(' ');
+              visualLines.push({ text: lineText, leftText: '', rightText: allText });
+              continue;
+            }
+
+            let bestGapIdx = -1;
+            let bestGapWidth = imageWidth * 0.1;
+            for (let wi = 0; wi < words.length - 1; wi++) {
+              const curX1 = words[wi].bbox?.x1 ?? 0;
+              const nextX0 = words[wi + 1].bbox?.x0 ?? 0;
+              const gap = nextX0 - curX1;
+              if (nextX0 >= imageWidth * 0.48 && gap > bestGapWidth) {
+                bestGapWidth = gap;
+                bestGapIdx = wi;
+              }
+            }
+
+            if (bestGapIdx !== -1) {
+              const leftWords = words.slice(0, bestGapIdx + 1).map((w) => String(w.text || '').trim());
+              const rightWords = words.slice(bestGapIdx + 1).map((w) => String(w.text || '').trim());
+              visualLines.push({
+                text: lineText,
+                leftText: leftWords.join(' '),
+                rightText: rightWords.join(' '),
+              });
+            } else {
+              visualLines.push({ text: lineText, leftText: lineText, rightText: '' });
+            }
+          } else {
+            visualLines.push({ text: lineText, leftText: lineText, rightText: '' });
+          }
+        }
+      }
+    }
+  }
+
+  if (visualLines.length === 0 && data.text) {
+    for (const raw of data.text.split(/\r?\n/)) {
+      const trimmed = raw.trim();
+      if (trimmed) {
+        visualLines.push({ text: trimmed, leftText: trimmed, rightText: '' });
+      }
+    }
+  }
+
+  return visualLines;
+}
+
 export async function scanMTScreenshots(
   files: File[],
   activeAccountId: string,
@@ -416,21 +561,30 @@ export async function scanMTScreenshots(
   });
 
   try {
-    const texts: string[] = [];
+    const allXauusd: TradingEntry[] = [];
+    const allOther: TradingEntry[] = [];
+    const allCashflow: TradingEntry[] = [];
+    let totalSkipped = 0;
+
     for (let i = 0; i < selected.length; i++) {
       const canvas = await preprocessScreenshotForOCR(selected[i]);
-      const {
-        data: { text },
-      } = await worker.recognize(canvas);
-      texts.push(text || '');
+      const { data } = await worker.recognize(canvas, {}, { blocks: true, text: true });
+      const visualLines = extractVisualLinesFromRecognition(data, canvas.width);
+      const parsed = parseVisualLinesToResults(visualLines, activeAccountId, i);
+      allXauusd.push(...parsed.xauusdEntries);
+      allOther.push(...parsed.otherTradeEntries);
+      allCashflow.push(...parsed.cashflowEntries);
+      totalSkipped += parsed.skippedRows;
       onProgress?.(Math.min(98, Math.round(((i + 1) / selected.length) * 95)));
     }
 
-    const merged = parseOCRTextToResults(texts.join('\n'), activeAccountId);
     onProgress?.(100);
     return {
       formatLabel: 'MT5',
-      ...merged,
+      xauusdEntries: allXauusd,
+      otherTradeEntries: allOther,
+      cashflowEntries: allCashflow,
+      skippedRows: totalSkipped,
     };
   } finally {
     await worker.terminate();

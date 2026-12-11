@@ -491,6 +491,7 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
                 <th className="py-2.5 px-4">{t('ប្រភេទ / ទិសដៅ', 'Type / Side')}</th>
                 <th className="py-2.5 px-4">Session</th>
                 <th className="py-2.5 px-4 text-right">Lot</th>
+                <th className="py-2.5 px-4 text-right">{t('តម្លៃទិញ/លក់ → បិទ', 'Entry → Exit')}</th>
                 <th className="py-2.5 px-4 text-right">Fee</th>
                 <th className="py-2.5 px-4 text-right">{t('សុទ្ធ Net ($)', 'Net ($)')}</th>
                 <th className="py-2.5 px-4 text-right">{t('% ដើមទុន', '% Cap')}</th>
@@ -503,6 +504,12 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
                 const net = getNetAmount(entry);
                 const pct =
                   targets.startingCapital > 0 ? (net / targets.startingCapital) * 100 : 0;
+                const hasPrices =
+                  entry.category === EntryCategory.TRADE &&
+                  ((typeof entry.entryPrice === 'number' && entry.entryPrice > 0) ||
+                    (typeof entry.exitPrice === 'number' && entry.exitPrice > 0));
+                const fmtPrice = (p?: number) =>
+                  typeof p === 'number' && p > 0 ? (p >= 50 ? p.toFixed(2) : Number(p.toFixed(5)).toString()) : '—';
                 return (
                   <tr key={entry.id} className="hover:bg-slate-50/80 transition-colors">
                     <td className="py-2.5 px-4 font-mono tabular-nums text-slate-700 whitespace-nowrap">
@@ -530,6 +537,9 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
                     </td>
                     <td className="py-2.5 px-4 text-right font-mono tabular-nums text-slate-700">
                       {entry.lotSize > 0 ? entry.lotSize.toFixed(2) : '-'}
+                    </td>
+                    <td className="py-2.5 px-4 text-right font-mono tabular-nums text-slate-600 whitespace-nowrap">
+                      {hasPrices ? `${fmtPrice(entry.entryPrice)} → ${fmtPrice(entry.exitPrice)}` : '—'}
                     </td>
                     <td className="py-2.5 px-4 text-right font-mono tabular-nums text-slate-500">
                       {entry.fee > 0 ? `-${formatUSD(entry.fee)}` : '$0.00'}

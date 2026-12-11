@@ -574,6 +574,28 @@ export const CalendarHeatmapView: React.FC<CalendarHeatmapViewProps> = ({
                       </span>
                       <span className="font-medium text-slate-700">{entry.setup}</span>
                     </div>
+                    {isTrade &&
+                      ((typeof entry.entryPrice === 'number' && entry.entryPrice > 0) ||
+                        (typeof entry.exitPrice === 'number' && entry.exitPrice > 0)) && (
+                        <div className="text-[11px] font-mono tabular-nums text-slate-600 flex items-center justify-between bg-slate-50 px-2 py-1 rounded-lg border border-slate-100">
+                          <span className="font-sans text-slate-500">
+                            {t('តម្លៃទិញ/លក់ → បិទ', 'Entry → Exit')}
+                          </span>
+                          <span className="font-semibold text-slate-800">
+                            {typeof entry.entryPrice === 'number' && entry.entryPrice > 0
+                              ? entry.entryPrice >= 50
+                                ? entry.entryPrice.toFixed(2)
+                                : entry.entryPrice
+                              : '—'}{' '}
+                            →{' '}
+                            {typeof entry.exitPrice === 'number' && entry.exitPrice > 0
+                              ? entry.exitPrice >= 50
+                                ? entry.exitPrice.toFixed(2)
+                                : entry.exitPrice
+                              : '—'}
+                          </span>
+                        </div>
+                      )}
                     {(entry.emotion || entry.mistakeTag || checklistIds.length > 0) && (
                       <div className="text-[11px] text-slate-600 flex flex-wrap items-center gap-x-2 gap-y-0.5">
                         {entry.emotion && <span>{entry.emotion}</span>}
