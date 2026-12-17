@@ -12,6 +12,7 @@ import {
   Trash2,
 } from 'lucide-react';
 import {
+  CurrencyDisplayMode,
   CurrencySettings,
   DailyAggregate,
   EntryCategory,
@@ -80,6 +81,23 @@ export const CalendarHeatmapView: React.FC<CalendarHeatmapViewProps> = ({
 
   const monthPrefix = `${viewYear}-${String(viewMonth + 1).padStart(2, '0')}`;
 
+  const getDayPercent = (pnl: number, fallbackPct = 0) =>
+    startingCapital > 0 ? (pnl / startingCapital) * 100 : fallbackPct;
+
+  const formatMobileCellMoney = (value: number) => {
+    const abs = Math.abs(value);
+    const sign = value > 0 ? '+' : value < 0 ? '-' : '';
+    if (currency.currencyMode === CurrencyDisplayMode.KHR) {
+      const riel = Math.round(abs * currency.khrRate);
+      if (riel >= 1_000_000) return `${sign}${(riel / 1_000_000).toFixed(1)}M`;
+      if (riel >= 1_000) return `${sign}${Math.round(riel / 1_000)}K`;
+      return `${sign}${riel}`;
+    }
+    if (abs >= 1000) return `${sign}$${(abs / 1000).toFixed(1)}K`;
+    if (abs >= 100) return `${sign}$${Math.round(abs)}`;
+    return `${sign}$${abs.toFixed(0)}`;
+  };
+
   const monthSummary = useMemo(() => {
     let pnl = 0;
     let trades = 0;
@@ -96,6 +114,15 @@ export const CalendarHeatmapView: React.FC<CalendarHeatmapViewProps> = ({
     const pct = startingCapital > 0 ? (pnl / startingCapital) * 100 : 0;
     return { pnl, trades, winDays, lossDays, pct };
   }, [dailyAggs, monthPrefix, startingCapital]);
+
+  const latestTradeMonth = useMemo(() => {
+    const tradeDays = dailyAggs.filter((d) => d.tradeCount > 0);
+    if (tradeDays.length === 0) return null;
+    const latest = tradeDays[tradeDays.length - 1].date;
+    const [y, m] = latest.split('-').map(Number);
+    if (!y || !m) return null;
+    return { year: y, month: m - 1, date: latest };
+  }, [dailyAggs]);
 
   const weeks = useMemo(() => {
     const firstDay = new Date(viewYear, viewMonth, 1);
@@ -164,6 +191,11 @@ export const CalendarHeatmapView: React.FC<CalendarHeatmapViewProps> = ({
   const selectedDayKhr = selectedDayAgg
     ? formatSecondaryKHR(selectedDayAgg.netTradingPnL, currency)
     : null;
+  const selectedDayPct = selectedDayAgg
+    ? getDayPercent(selectedDayAgg.netTradingPnL, selectedDayAgg.returnPercent)
+    : 0;
+
+  const mobileWeekdays = lang === 'en' ? ['S', 'M', 'T', 'W', 'T', 'F', 'S'] : ['អា', 'ច', 'អ', 'ព', 'ព្រ', 'សុ', 'ស'];
 
   return (
     <div className="grid grid-cols-1 xl:grid-cols-4 gap-5">
@@ -171,7 +203,7 @@ export const CalendarHeatmapView: React.FC<CalendarHeatmapViewProps> = ({
       <div className="xl:col-span-3 bg-white rounded-2xl border border-slate-200 shadow-xs overflow-hidden">
         <div className="p-4 border-b border-slate-200 bg-gradient-to-r from-indigo-50/70 via-white to-amber-50/60 flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-3">
-            <div className="w-9 h-9 rounded-xl bg-gradient-to-br from-indigo-500 to-violet-600 text-white flex items-center justify-center">
+            <div className="w-9 h-9 rounded-xl bg-gradient-to-br from-indigo-500 to-violet-600 text-white flex items-center justify-center shrink-0">
               <CalendarIcon className="w-4 h-4" />
             </div>
             <div>
@@ -189,7 +221,23 @@ export const CalendarHeatmapView: React.FC<CalendarHeatmapViewProps> = ({
             </div>
           </div>
 
-          <div className="flex flex-wrap items-center gap-3">
+          <div className="flex flex-wrap items-center gap-2.5">
+            {monthSummary.trades === 0 &&
+              latestTradeMonth &&
+              (latestTradeMonth.year !== viewYear || latestTradeMonth.month !== viewMonth) && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setViewYear(latestTradeMonth.year);
+                    setViewMonth(latestTradeMonth.month);
+                    setSelectedDate(latestTradeMonth.date);
+                  }}
+                  className="px-2.5 py-1.5 rounded-lg border border-indigo-200 bg-indigo-50 text-indigo-700 hover:bg-indigo-100 text-xs font-semibold cursor-pointer"
+                >
+                  {t('ទៅខែមាន Trade', 'Jump to Trades')}
+                </button>
+              )}
+
             <div className="inline-flex items-center gap-1.5 text-xs bg-white px-2.5 py-1 rounded-lg border border-slate-200">
               <span className="text-slate-600 font-semibold whitespace-nowrap">
                 {t('កម្រិត Trade/ថ្ងៃ:', 'Max Trades/Day:')}
@@ -228,8 +276,132 @@ export const CalendarHeatmapView: React.FC<CalendarHeatmapViewProps> = ({
           </div>
         </div>
 
-        <div className="p-4 overflow-x-auto">
-          <div className="min-w-[680px]">
+        {/* Mobile Full-Width 7-Column Calendar (Zero Horizontal Cutoff) */}
+        <div className="md:hidden p-2.5 space-y-3">
+          <div className="grid grid-cols-7 gap-1 text-center text-[11px] font-bold text-slate-500">
+            {mobileWeekdays.map((day, i) => (
+              <div key={i} className="py-1">
+                {day}
+              </div>
+            ))}
+          </div>
+
+          <div className="space-y-1">
+            {weeks.map((week, wIdx) => (
+              <div key={wIdx} className="grid grid-cols-7 gap-1">
+                {week.days.map((cell, cIdx) => {
+                  if (!cell.date || !cell.dayNum) {
+                    return (
+                      <div
+                        key={cIdx}
+                        className="min-h-[62px] rounded-lg bg-slate-50/70 border border-slate-100"
+                      />
+                    );
+                  }
+                  const agg = aggByDate.get(cell.date);
+                  const hasTrades = Boolean(agg && agg.tradeCount > 0);
+                  const pnl = agg?.netTradingPnL ?? 0;
+                  const isSelected = selectedDate === cell.date;
+                  const isToday = cell.date === getTodayISO();
+
+                  let bgClass = 'bg-white border-slate-200';
+                  let pnlText = 'text-slate-400';
+                  if (hasTrades) {
+                    if (pnl > 0) {
+                      bgClass = 'bg-emerald-50/90 border-emerald-300';
+                      pnlText = 'text-emerald-700';
+                    } else if (pnl < 0) {
+                      bgClass = 'bg-rose-50/90 border-rose-300';
+                      pnlText = 'text-rose-700';
+                    } else {
+                      bgClass = 'bg-amber-50/80 border-amber-300';
+                      pnlText = 'text-amber-700';
+                    }
+                  }
+
+                  return (
+                    <button
+                      key={cell.date}
+                      type="button"
+                      onClick={() => setSelectedDate(cell.date!)}
+                      className={`min-h-[62px] p-1 rounded-lg border text-left flex flex-col justify-between transition-all cursor-pointer overflow-hidden ${bgClass} ${
+                        isSelected ? 'ring-2 ring-indigo-600 ring-offset-1' : ''
+                      }`}
+                    >
+                      <div className="flex items-center justify-between w-full gap-0.5">
+                        <span
+                          className={`text-[11px] font-mono tabular-nums font-bold leading-none ${
+                            isToday
+                              ? 'px-1 py-0.5 rounded bg-indigo-600 text-white'
+                              : 'text-slate-700'
+                          }`}
+                        >
+                          {cell.dayNum}
+                        </span>
+                        {hasTrades && agg && (
+                          <span
+                            className={`text-[9px] font-mono tabular-nums leading-none ${
+                              agg.tradeCount > maxTradesPerDay
+                                ? 'text-rose-600 font-bold'
+                                : 'text-slate-500'
+                            }`}
+                          >
+                            {agg.tradeCount}T
+                          </span>
+                        )}
+                      </div>
+
+                      {hasTrades ? (
+                        <div className={`text-[10px] font-bold font-mono tabular-nums tracking-tight leading-tight ${pnlText}`}>
+                          {formatMobileCellMoney(pnl)}
+                        </div>
+                      ) : (
+                        <div className="text-[10px] text-slate-300 leading-none">-</div>
+                      )}
+                    </button>
+                  );
+                })}
+              </div>
+            ))}
+          </div>
+
+          {/* Mobile Weekly Summary Strip */}
+          <div className="pt-2 border-t border-slate-100">
+            <div className="text-[11px] font-bold text-slate-600 mb-1.5">
+              {t('សរុបតាមសប្តាហ៍ (Weekly Summary)', 'Weekly Summary')}
+            </div>
+            <div className="grid grid-cols-2 gap-1.5">
+              {weeks.map((week, wIdx) => (
+                <div
+                  key={wIdx}
+                  className={`px-2.5 py-2 rounded-lg border flex items-center justify-between gap-2 text-xs ${
+                    week.weekTrades > 0
+                      ? week.weekPnL >= 0
+                        ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                        : 'bg-rose-50 border-rose-200 text-rose-800'
+                      : 'bg-slate-50 border-slate-200 text-slate-400'
+                  }`}
+                >
+                  <div>
+                    <div className="text-[10px] font-semibold">
+                      {t('សប្តាហ៍', 'W')} {wIdx + 1}
+                    </div>
+                    <div className="text-[10px] font-mono opacity-80">{week.weekTrades}T</div>
+                  </div>
+                  <div className="font-bold font-mono tabular-nums text-xs">
+                    {week.weekTrades > 0
+                      ? formatSignedPrimaryMoney(week.weekPnL, currency)
+                      : formatPrimaryMoney(0, currency)}
+                  </div>
+                </div>
+              ))}
+            </div>
+          </div>
+        </div>
+
+        {/* Desktop 8-Column Calendar Matrix */}
+        <div className="hidden md:block p-4 overflow-x-auto">
+          <div className="min-w-[640px]">
             {/* Header Row */}
             <div className="grid grid-cols-8 gap-2 mb-2 text-center text-xs font-bold text-slate-500">
               {(lang === 'en' ? EN_WEEKDAYS_SHORT : KHMER_WEEKDAYS_SHORT).map((day) => (
@@ -258,6 +430,7 @@ export const CalendarHeatmapView: React.FC<CalendarHeatmapViewProps> = ({
                     const pnl = agg?.netTradingPnL ?? 0;
                     const isSelected = selectedDate === cell.date;
                     const isToday = cell.date === getTodayISO();
+                    const dayPct = agg ? getDayPercent(pnl, agg.returnPercent) : 0;
 
                     let bgClass = 'bg-white border-slate-200 hover:border-indigo-300';
                     let pnlText = 'text-slate-400';
@@ -318,7 +491,7 @@ export const CalendarHeatmapView: React.FC<CalendarHeatmapViewProps> = ({
                               {formatSignedPrimaryMoney(pnl, currency)}
                             </div>
                             <div className="text-[10px] font-mono tabular-nums text-slate-500">
-                              {formatPercent(agg.returnPercent, true)}
+                              {formatPercent(dayPct, true)}
                             </div>
                           </div>
                         ) : (
@@ -400,10 +573,10 @@ export const CalendarHeatmapView: React.FC<CalendarHeatmapViewProps> = ({
                   <span className="text-slate-500 font-sans block">{t('ភាគរយ % ថ្ងៃ', 'Day Return %')}</span>
                   <span
                     className={`text-base font-bold ${
-                      selectedDayAgg.returnPercent >= 0 ? 'text-emerald-600' : 'text-rose-600'
+                      selectedDayPct >= 0 ? 'text-emerald-600' : 'text-rose-600'
                     }`}
                   >
-                    {formatPercent(selectedDayAgg.returnPercent, true)}
+                    {formatPercent(selectedDayPct, true)}
                   </span>
                 </div>
               </div>

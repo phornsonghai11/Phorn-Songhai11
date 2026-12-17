@@ -141,6 +141,14 @@ function markUnsyncedLocal(flag: boolean) {
   }
 }
 
+function hasUnsyncedLocal(): boolean {
+  try {
+    return localStorage.getItem(STORAGE_UNSYNCED_KEY) === '1';
+  } catch {
+    return false;
+  }
+}
+
 interface StoredPrefs {
   currencyMode: CurrencyDisplayMode;
   khrRate: number;
@@ -728,10 +736,10 @@ export default function App() {
           hasCloudPrefsRef.current = true;
           markUnsyncedLocal(false);
           setLastSyncedAt(new Date());
-        } else {
-          // Cloud already has accounts: merge any local-only custom accounts or non-seed entries
+        } else if (hasUnsyncedLocal()) {
+          // Cloud already has accounts AND this device has offline/unsynced changes: merge only those into Cloud
           const existingEntriesSnap = await getDocs(
-            query(collection(db, 'users', uid, 'entries'), where('ownerId', '==', uid), limit(1000)),
+            query(collection(db, 'users', uid, 'entries'), where('ownerId', '==', uid), limit(5000)),
           );
           const cloudAccIds = new Set(existingAccSnap.docs.map((d) => d.id));
           const cloudEntryIds = new Set(existingEntriesSnap.docs.map((d) => d.id));
@@ -874,7 +882,7 @@ export default function App() {
             };
           });
           if (list.length > 0) {
-            setAccounts(list);
+            setAccounts(list.sort((a, b) => a.id.localeCompare(b.id)));
           }
           setCloudSynced(true);
           setLastSyncedAt(new Date());
@@ -887,7 +895,7 @@ export default function App() {
       const entryListQuery = query(
         collection(db, 'users', uid, 'entries'),
         where('ownerId', '==', uid),
-        limit(1000),
+        limit(5000),
       );
       unsubEntries = onSnapshot(
         entryListQuery,
@@ -915,7 +923,9 @@ export default function App() {
               checklistRuleIds: sanitizeStringList(d.checklistRuleIds, 10),
             };
           });
-          setEntries(list.sort((a, b) => b.date.localeCompare(a.date)));
+          setEntries(
+            list.sort((a, b) => b.date.localeCompare(a.date) || a.id.localeCompare(b.id)),
+          );
           setCloudSynced(true);
           setLastSyncedAt(new Date());
         },
@@ -1099,9 +1109,11 @@ export default function App() {
           setLastSyncedAt(new Date());
           return;
         } catch (createErr) {
+          markUnsyncedLocal(true);
           handleFirestoreError(createErr, OperationType.CREATE, `users/${user.uid}/accounts/${id}`);
         }
       }
+      markUnsyncedLocal(true);
       handleFirestoreError(err, OperationType.UPDATE, `users/${user.uid}/accounts/${id}`);
     }
   };
@@ -1130,6 +1142,7 @@ export default function App() {
       );
       setLastSyncedAt(new Date());
     } catch (err) {
+      markUnsyncedLocal(true);
       handleFirestoreError(err, OperationType.CREATE, `users/${user.uid}/accounts/${cleanAcc.id}`);
     }
   };
@@ -1202,6 +1215,7 @@ export default function App() {
           setLastSyncedAt(new Date());
           return;
         } catch (createErr) {
+          markUnsyncedLocal(true);
           handleFirestoreError(
             createErr,
             OperationType.CREATE,
@@ -1209,6 +1223,7 @@ export default function App() {
           );
         }
       }
+      markUnsyncedLocal(true);
       handleFirestoreError(
         err,
         exists ? OperationType.UPDATE : OperationType.CREATE,
@@ -1240,9 +1255,11 @@ export default function App() {
           setLastSyncedAt(new Date());
           return;
         } catch (createErr) {
+          markUnsyncedLocal(true);
           handleFirestoreError(createErr, OperationType.CREATE, `users/${user.uid}/entries/${id}`);
         }
       }
+      markUnsyncedLocal(true);
       handleFirestoreError(err, OperationType.UPDATE, `users/${user.uid}/entries/${id}`);
     }
   };
@@ -1296,6 +1313,7 @@ export default function App() {
       );
       setLastSyncedAt(new Date());
     } catch (err) {
+      markUnsyncedLocal(true);
       handleFirestoreError(err, OperationType.CREATE, `users/${user.uid}/entries/${blankRow.id}`);
     }
   };
@@ -1377,6 +1395,7 @@ export default function App() {
       }
       setLastSyncedAt(new Date());
     } catch (err) {
+      markUnsyncedLocal(true);
       handleFirestoreError(err, OperationType.WRITE, `users/${currentUser.uid}/entries`);
     }
   };
@@ -1728,86 +1747,93 @@ export default function App() {
     try {
       const [cloudAccSnap, cloudEntrySnap] = await Promise.all([
         getDocs(query(collection(db, 'users', uid, 'accounts'), where('ownerId', '==', uid), limit(50))),
-        getDocs(query(collection(db, 'users', uid, 'entries'), where('ownerId', '==', uid), limit(1000))),
+        getDocs(query(collection(db, 'users', uid, 'entries'), where('ownerId', '==', uid), limit(5000))),
       ]);
 
-      const cloudAccIds = new Set(cloudAccSnap.docs.map((d) => d.id));
-      const cloudEntryIds = new Set(cloudEntrySnap.docs.map((d) => d.id));
-      const accIdSet = new Set(accounts.map((a) => sanitizeId(a.id, 'acc')));
-      const fallbackAccId = accounts[0] ? sanitizeId(accounts[0].id, 'acc') : 'acc-real';
+      const shouldPushLocal = cloudAccSnap.empty || hasUnsyncedLocal();
+      if (shouldPushLocal) {
+        const cloudAccIds = new Set(cloudAccSnap.docs.map((d) => d.id));
+        const cloudEntryIds = new Set(cloudEntrySnap.docs.map((d) => d.id));
+        const accIdSet = new Set(accounts.map((a) => sanitizeId(a.id, 'acc')));
+        const fallbackAccId = accounts[0] ? sanitizeId(accounts[0].id, 'acc') : 'acc-real';
 
-      const createOps: Array<{ ref: ReturnType<typeof doc>; data: Record<string, unknown> }> = [];
-      const updateOps: Array<{ ref: ReturnType<typeof doc>; data: Record<string, unknown> }> = [];
+        const createOps: Array<{ ref: ReturnType<typeof doc>; data: Record<string, unknown> }> = [];
+        const updateOps: Array<{ ref: ReturnType<typeof doc>; data: Record<string, unknown> }> = [];
 
-      for (const acc of accounts) {
-        const aid = sanitizeId(acc.id, 'acc');
-        const accRef = doc(db, 'users', uid, 'accounts', aid);
-        if (cloudAccIds.has(aid)) {
-          updateOps.push({ ref: accRef, data: toAccountUpdatePayload(acc) });
-        } else {
-          createOps.push({ ref: accRef, data: toAccountCreatePayload(acc, uid) });
+        for (const acc of accounts) {
+          const aid = sanitizeId(acc.id, 'acc');
+          const accRef = doc(db, 'users', uid, 'accounts', aid);
+          if (cloudAccIds.has(aid)) {
+            updateOps.push({ ref: accRef, data: toAccountUpdatePayload(acc) });
+          } else {
+            createOps.push({ ref: accRef, data: toAccountCreatePayload(acc, uid) });
+          }
         }
-      }
 
-      for (const entry of entries) {
-        const eid = sanitizeId(entry.id, 'row');
-        const targetAccId = accIdSet.has(sanitizeId(entry.accountId, 'acc'))
-          ? sanitizeId(entry.accountId, 'acc')
-          : fallbackAccId;
-        const entryRef = doc(db, 'users', uid, 'entries', eid);
-        if (cloudEntryIds.has(eid)) {
-          updateOps.push({
-            ref: entryRef,
-            data: toEntryUpdatePayload({ ...entry, accountId: targetAccId }),
-          });
-        } else {
-          createOps.push({
-            ref: entryRef,
-            data: toEntryCreatePayload({ ...entry, accountId: targetAccId }, uid),
-          });
+        for (const entry of entries) {
+          const eid = sanitizeId(entry.id, 'row');
+          if (eid.startsWith('seed-') && !cloudAccSnap.empty) continue;
+          const targetAccId = accIdSet.has(sanitizeId(entry.accountId, 'acc'))
+            ? sanitizeId(entry.accountId, 'acc')
+            : fallbackAccId;
+          const entryRef = doc(db, 'users', uid, 'entries', eid);
+          if (cloudEntryIds.has(eid)) {
+            updateOps.push({
+              ref: entryRef,
+              data: toEntryUpdatePayload({ ...entry, accountId: targetAccId }),
+            });
+          } else {
+            createOps.push({
+              ref: entryRef,
+              data: toEntryCreatePayload({ ...entry, accountId: targetAccId }, uid),
+            });
+          }
         }
-      }
 
-      for (let i = 0; i < createOps.length; i += 400) {
-        const batch = writeBatch(db);
-        for (const op of createOps.slice(i, i + 400)) {
-          batch.set(op.ref, op.data);
+        for (let i = 0; i < createOps.length; i += 400) {
+          const batch = writeBatch(db);
+          for (const op of createOps.slice(i, i + 400)) {
+            batch.set(op.ref, op.data);
+          }
+          await batch.commit();
         }
-        await batch.commit();
-      }
-      for (let i = 0; i < updateOps.length; i += 400) {
-        const batch = writeBatch(db);
-        for (const op of updateOps.slice(i, i + 400)) {
-          batch.update(op.ref, op.data);
+        for (let i = 0; i < updateOps.length; i += 400) {
+          const batch = writeBatch(db);
+          for (const op of updateOps.slice(i, i + 400)) {
+            batch.update(op.ref, op.data);
+          }
+          await batch.commit();
         }
-        await batch.commit();
-      }
 
-      await syncPrefsToCloud(prefs);
+        await syncPrefsToCloud(prefs);
+      }
 
       // Re-pull latest cloud accounts & entries so Phone and Desktop converge immediately
       const [latestAccSnap, latestEntrySnap] = await Promise.all([
         getDocs(query(collection(db, 'users', uid, 'accounts'), where('ownerId', '==', uid), limit(50))),
-        getDocs(query(collection(db, 'users', uid, 'entries'), where('ownerId', '==', uid), limit(1000))),
+        getDocs(query(collection(db, 'users', uid, 'entries'), where('ownerId', '==', uid), limit(5000))),
       ]);
+      const fallbackAccId = latestAccSnap.docs[0]?.id || accounts[0]?.id || 'acc-real';
       if (!latestAccSnap.empty) {
-        const syncedAccounts: TradingAccount[] = latestAccSnap.docs.map((docSnap) => {
-          const d = docSnap.data();
-          return {
-            id: docSnap.id,
-            name: String(d.name || 'Account'),
-            accountType: (d.accountType as AccountType) || AccountType.REAL,
-            broker: String(d.broker || ''),
-            startingCapital: Number(d.startingCapital) || 1000,
-            syncMode: (d.syncMode as TargetSyncMode) || TargetSyncMode.FROM_DAILY,
-            dailyTargetAmount: Number(d.dailyTargetAmount) || 0,
-            monthlyTargetAmount: Number(d.monthlyTargetAmount) || 0,
-            yearlyTargetAmount: Number(d.yearlyTargetAmount) || 0,
-            dailyTargetPercent: Number(d.dailyTargetPercent) || 0,
-            tradingDaysPerMonth: Number(d.tradingDaysPerMonth) || 22,
-            maxDailyLossPercent: Number(d.maxDailyLossPercent) || 3,
-          };
-        });
+        const syncedAccounts: TradingAccount[] = latestAccSnap.docs
+          .map((docSnap) => {
+            const d = docSnap.data();
+            return {
+              id: docSnap.id,
+              name: String(d.name || 'Account'),
+              accountType: (d.accountType as AccountType) || AccountType.REAL,
+              broker: String(d.broker || ''),
+              startingCapital: Number(d.startingCapital) || 1000,
+              syncMode: (d.syncMode as TargetSyncMode) || TargetSyncMode.FROM_DAILY,
+              dailyTargetAmount: Number(d.dailyTargetAmount) || 0,
+              monthlyTargetAmount: Number(d.monthlyTargetAmount) || 0,
+              yearlyTargetAmount: Number(d.yearlyTargetAmount) || 0,
+              dailyTargetPercent: Number(d.dailyTargetPercent) || 0,
+              tradingDaysPerMonth: Number(d.tradingDaysPerMonth) || 22,
+              maxDailyLossPercent: Number(d.maxDailyLossPercent) || 3,
+            };
+          })
+          .sort((a, b) => a.id.localeCompare(b.id));
         setAccounts(syncedAccounts);
       }
       const syncedEntries: TradingEntry[] = latestEntrySnap.docs.map((docSnap) => {
@@ -1833,17 +1859,17 @@ export default function App() {
           checklistRuleIds: sanitizeStringList(d.checklistRuleIds, 10),
         };
       });
-      if (syncedEntries.length > 0) {
-        setEntries(syncedEntries.sort((a, b) => b.date.localeCompare(a.date)));
-      }
+      setEntries(
+        syncedEntries.sort((a, b) => b.date.localeCompare(a.date) || a.id.localeCompare(b.id)),
+      );
 
       markUnsyncedLocal(false);
       setCloudSynced(true);
       setLastSyncedAt(new Date());
       setSyncNotice(
         t(
-          `Sync ទៅ Google Cloud ជោគជ័យ (${latestAccSnap.size || accounts.length} គណនី, ${syncedEntries.length || entries.length} កំណត់ត្រា)!`,
-          `Synced with Google Cloud (${latestAccSnap.size || accounts.length} accounts, ${syncedEntries.length || entries.length} entries)!`,
+          `Sync ទៅ Google Cloud ជោគជ័យ (${latestAccSnap.size || accounts.length} គណនី, ${syncedEntries.length} កំណត់ត្រា)!`,
+          `Synced with Google Cloud (${latestAccSnap.size || accounts.length} accounts, ${syncedEntries.length} entries)!`,
         ),
       );
     } catch (err) {
