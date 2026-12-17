@@ -790,7 +790,18 @@ export default function App() {
           markUnsyncedLocal(false);
         }
       } catch (err) {
-        handleFirestoreError(err, OperationType.WRITE, `users/${uid}`);
+        try {
+          handleFirestoreError(err, OperationType.WRITE, `users/${uid}`);
+        } catch (loggedErr) {
+          const msg = loggedErr instanceof Error ? loggedErr.message : String(loggedErr);
+          console.warn('Initial cloud merge warning (attaching live listeners anyway):', msg);
+          setSyncNotice(
+            t(
+              'កំពុងភ្ជាប់ទិន្នន័យពី Cloud... សូមរង់ចាំបន្តិច ឬចុចប៊ូតុង Sync',
+              'Connecting to Cloud data... tap Sync if data does not appear.',
+            ),
+          );
+        }
       }
 
       // 3. Attach real-time listeners (bounded with limit for quota efficiency)
@@ -1773,17 +1784,80 @@ export default function App() {
       }
 
       await syncPrefsToCloud(prefs);
+
+      // Re-pull latest cloud accounts & entries so Phone and Desktop converge immediately
+      const [latestAccSnap, latestEntrySnap] = await Promise.all([
+        getDocs(query(collection(db, 'users', uid, 'accounts'), where('ownerId', '==', uid), limit(50))),
+        getDocs(query(collection(db, 'users', uid, 'entries'), where('ownerId', '==', uid), limit(1000))),
+      ]);
+      if (!latestAccSnap.empty) {
+        const syncedAccounts: TradingAccount[] = latestAccSnap.docs.map((docSnap) => {
+          const d = docSnap.data();
+          return {
+            id: docSnap.id,
+            name: String(d.name || 'Account'),
+            accountType: (d.accountType as AccountType) || AccountType.REAL,
+            broker: String(d.broker || ''),
+            startingCapital: Number(d.startingCapital) || 1000,
+            syncMode: (d.syncMode as TargetSyncMode) || TargetSyncMode.FROM_DAILY,
+            dailyTargetAmount: Number(d.dailyTargetAmount) || 0,
+            monthlyTargetAmount: Number(d.monthlyTargetAmount) || 0,
+            yearlyTargetAmount: Number(d.yearlyTargetAmount) || 0,
+            dailyTargetPercent: Number(d.dailyTargetPercent) || 0,
+            tradingDaysPerMonth: Number(d.tradingDaysPerMonth) || 22,
+            maxDailyLossPercent: Number(d.maxDailyLossPercent) || 3,
+          };
+        });
+        setAccounts(syncedAccounts);
+      }
+      const syncedEntries: TradingEntry[] = latestEntrySnap.docs.map((docSnap) => {
+        const d = docSnap.data();
+        return {
+          id: docSnap.id,
+          accountId: String(d.accountId || fallbackAccId),
+          date: String(d.date || getTodayISO()),
+          category: (d.category as EntryCategory) || EntryCategory.TRADE,
+          direction: (d.direction as TradeDirection) || TradeDirection.NONE,
+          session: (d.session as TradingSession) || TradingSession.GENERAL,
+          lotSize: Number(d.lotSize) || 0,
+          entryPrice: typeof d.entryPrice === 'number' ? d.entryPrice : undefined,
+          exitPrice: typeof d.exitPrice === 'number' ? d.exitPrice : undefined,
+          pips: typeof d.pips === 'number' ? d.pips : undefined,
+          grossAmount: Number(d.grossAmount) || 0,
+          fee: Number(d.fee) || 0,
+          setup: String(d.setup || ''),
+          note: String(d.note || ''),
+          emotion: String(d.emotion || ''),
+          mistakeTag: String(d.mistakeTag || ''),
+          chartUrl: String(d.chartUrl || ''),
+          checklistRuleIds: sanitizeStringList(d.checklistRuleIds, 10),
+        };
+      });
+      if (syncedEntries.length > 0) {
+        setEntries(syncedEntries.sort((a, b) => b.date.localeCompare(a.date)));
+      }
+
       markUnsyncedLocal(false);
       setCloudSynced(true);
       setLastSyncedAt(new Date());
       setSyncNotice(
         t(
-          `Sync ទៅ Google Cloud ជោគជ័យ (${accounts.length} គណនី, ${entries.length} កំណត់ត្រា)!`,
-          `Synced to Google Cloud (${accounts.length} accounts, ${entries.length} entries)!`,
+          `Sync ទៅ Google Cloud ជោគជ័យ (${latestAccSnap.size || accounts.length} គណនី, ${syncedEntries.length || entries.length} កំណត់ត្រា)!`,
+          `Synced with Google Cloud (${latestAccSnap.size || accounts.length} accounts, ${syncedEntries.length || entries.length} entries)!`,
         ),
       );
     } catch (err) {
-      handleFirestoreError(err, OperationType.WRITE, `users/${uid}`);
+      try {
+        handleFirestoreError(err, OperationType.WRITE, `users/${uid}`);
+      } catch (loggedErr) {
+        const msg = loggedErr instanceof Error ? loggedErr.message : String(loggedErr);
+        setAuthError(
+          t(
+            `Sync មានបញ្ហាបណ្ដោះអាសន្ន: ${msg}`,
+            `Sync warning: ${msg}`,
+          ),
+        );
+      }
     } finally {
       setIsManualSyncing(false);
     }
