@@ -13,6 +13,7 @@ import {
   Plus,
   RotateCcw,
   Search,
+  Server,
   Trash2,
   Upload,
   X,
@@ -40,6 +41,7 @@ import {
   formatSecondaryKHR,
   formatSignedPrimaryMoney,
   formatUSD,
+  getEntryFingerprint,
   getNetAmount,
   getScreenshotMap,
   getTodayISO,
@@ -63,6 +65,9 @@ interface ExcelSheetViewProps {
   onDeleteEntriesBatch?: (ids: string[]) => void;
   onQuickAddRow: () => void;
   onImportEntries: (imported: TradingEntry[], options?: { allowDuplicates?: boolean }) => void;
+  onOpenMt5AutoSync?: () => void;
+  mt5AutoSyncPendingCount?: number;
+  mt5AutoSyncConnected?: boolean;
 }
 
 interface ScannedImportSummary {
@@ -201,6 +206,9 @@ export const ExcelSheetView: React.FC<ExcelSheetViewProps> = ({
   onDeleteEntriesBatch,
   onQuickAddRow,
   onImportEntries,
+  onOpenMt5AutoSync,
+  mt5AutoSyncPendingCount = 0,
+  mt5AutoSyncConnected = false,
 }) => {
   const { t } = useLanguage();
   const [search, setSearch] = useState('');
@@ -274,6 +282,39 @@ export const ExcelSheetView: React.FC<ExcelSheetViewProps> = ({
     const pct = targets.startingCapital > 0 ? (net / targets.startingCapital) * 100 : 0;
     return { lots, gross, fees, net, pct };
   }, [rows, targets.startingCapital]);
+
+  const scanReviewSummary = useMemo(() => {
+    if (!scanReview) return null;
+    let tradeCount = 0;
+    let totalLots = 0;
+    let totalNet = 0;
+    let winCount = 0;
+    let lossCount = 0;
+
+    const existingFps = new Set(allEntries.map((e) => getEntryFingerprint(e)));
+    const reviewFpCounts = new Map<string, number>();
+    for (const r of scanReview.rows) {
+      const fp = getEntryFingerprint(r);
+      reviewFpCounts.set(fp, (reviewFpCounts.get(fp) ?? 0) + 1);
+    }
+
+    const matchIds = new Set<string>();
+    for (const r of scanReview.rows) {
+      const fp = getEntryFingerprint(r);
+      if (existingFps.has(fp) || (reviewFpCounts.get(fp) ?? 0) > 1) {
+        matchIds.add(r.id);
+      }
+      if (r.category === EntryCategory.TRADE) {
+        tradeCount += 1;
+        totalLots += Number(r.lotSize) || 0;
+        const net = getNetAmount(r);
+        totalNet += net;
+        if (net >= 0) winCount += 1;
+        else lossCount += 1;
+      }
+    }
+    return { tradeCount, totalLots, totalNet, winCount, lossCount, matchIds };
+  }, [scanReview, allEntries]);
 
   const toggleSort = (key: SortKey) => {
     if (sortKey === key) setSortAsc(!sortAsc);
@@ -724,6 +765,27 @@ export const ExcelSheetView: React.FC<ExcelSheetViewProps> = ({
             <Upload className="w-3.5 h-3.5" />
             {t('នាំចូល MT4/MT5', 'Import MT4/MT5')}
           </button>
+          {onOpenMt5AutoSync && (
+            <button
+              type="button"
+              onClick={onOpenMt5AutoSync}
+              title={t('ភ្ជាប់ Auto Sync ផ្ទាល់ពី MT5 Desktop / VPS', 'Connect live Auto Sync from MT5 Desktop / VPS')}
+              className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-semibold text-indigo-800 bg-indigo-50 border border-indigo-300 hover:bg-indigo-100 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <span
+                className={`w-2 h-2 rounded-full ${
+                  mt5AutoSyncConnected ? 'bg-emerald-500 animate-pulse' : 'bg-slate-400'
+                }`}
+              />
+              <Server className="w-3.5 h-3.5" />
+              {t('Auto Sync VPS', 'Auto Sync VPS')}
+              {mt5AutoSyncPendingCount > 0 && (
+                <span className="px-1.5 py-0.5 rounded-full bg-amber-500 text-white text-[10px] font-bold">
+                  {mt5AutoSyncPendingCount}
+                </span>
+              )}
+            </button>
+          )}
           <input
             ref={mtInputRef}
             type="file"
@@ -912,6 +974,26 @@ export const ExcelSheetView: React.FC<ExcelSheetViewProps> = ({
                   'Edit date, Lot, Entry/Exit price, or P&L directly below before saving to your journal.',
                 )}
               </p>
+              {scanReviewSummary && (
+                <div className="flex flex-wrap items-center gap-2 pt-1 text-[11px] font-semibold">
+                  <span className="px-2 py-0.5 rounded-md bg-white border border-amber-200 text-slate-700 font-mono">
+                    {t('Trade:', 'Trades:')} {scanReviewSummary.tradeCount} ({scanReviewSummary.winCount}W / {scanReviewSummary.lossCount}L)
+                  </span>
+                  <span className="px-2 py-0.5 rounded-md bg-white border border-amber-200 text-slate-700 font-mono">
+                    Lot: {scanReviewSummary.totalLots.toFixed(2)}
+                  </span>
+                  <span
+                    className={`px-2 py-0.5 rounded-md bg-white border font-mono font-bold ${
+                      scanReviewSummary.totalNet >= 0
+                        ? 'border-emerald-200 text-emerald-700'
+                        : 'border-rose-200 text-rose-700'
+                    }`}
+                  >
+                    {t('សរុប Trade P&L:', 'Trade P&L Sum:')}{' '}
+                    {formatSignedPrimaryMoney(scanReviewSummary.totalNet, currency)}
+                  </span>
+                </div>
+              )}
             </div>
 
             <div className="flex items-center gap-2 shrink-0">
@@ -1056,17 +1138,30 @@ export const ExcelSheetView: React.FC<ExcelSheetViewProps> = ({
                         />
                       </td>
                       <td className="py-1.5 px-2.5 border-r border-slate-200 whitespace-nowrap">
-                        {warn ? (
-                          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-rose-100 text-rose-800 text-[11px] font-semibold">
-                            <AlertTriangle className="w-3 h-3 shrink-0" />
-                            {warn}
-                          </span>
-                        ) : (
-                          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-emerald-100 text-emerald-800 text-[11px] font-semibold">
-                            <CheckCircle2 className="w-3 h-3 shrink-0" />
-                            OK
-                          </span>
-                        )}
+                        <div className="flex items-center gap-1">
+                          {warn ? (
+                            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-rose-100 text-rose-800 text-[11px] font-semibold">
+                              <AlertTriangle className="w-3 h-3 shrink-0" />
+                              {warn}
+                            </span>
+                          ) : (
+                            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-emerald-100 text-emerald-800 text-[11px] font-semibold">
+                              <CheckCircle2 className="w-3 h-3 shrink-0" />
+                              OK
+                            </span>
+                          )}
+                          {scanReviewSummary?.matchIds.has(row.id) && (
+                            <span
+                              title={t(
+                                'មានតម្លៃដូចជួរផ្សេងទៀត (រក្សាទុកទាំងអស់ — លុបចោលបានបើស្ទួនរូប)',
+                                'Same price/P&L as another row (kept all — remove if photo overlap)',
+                              )}
+                              className="px-1.5 py-0.5 rounded bg-sky-100 text-sky-800 text-[10px] font-semibold"
+                            >
+                              {t('តម្លៃដូចគ្នា', 'Same')}
+                            </span>
+                          )}
+                        </div>
                       </td>
                       <td className="py-1.5 px-2 text-center">
                         <button

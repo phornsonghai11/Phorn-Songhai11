@@ -233,6 +233,8 @@ function parseVisualLinesToResults(
   visualLines: OCRVisualLine[],
   activeAccountId: string,
   imageIndex: number,
+  batchStamp: string,
+  seenIds: Set<string>,
 ): {
   xauusdEntries: TradingEntry[];
   otherTradeEntries: TradingEntry[];
@@ -287,7 +289,6 @@ function parseVisualLinesToResults(
   const cashflowEntries: TradingEntry[] = [];
   const warningsById: Record<string, string> = {};
   const imageIndexById: Record<string, number> = {};
-  const seenIds = new Set<string>();
   let skippedRows = 0;
   const fallbackDate = getTodayISO();
 
@@ -328,11 +329,14 @@ function parseVisualLinesToResults(
         return;
       }
       const isDeposit = kindWord === 'deposit' || (kindWord !== 'withdrawal' && amount > 0);
-      const id = sanitizeId(
-        `mt-img-bal-${date}-${isDeposit ? 'dep' : 'wd'}-${Math.round(Math.abs(amount) * 100)}`,
+      let id = sanitizeId(
+        `mt-img-bal-${batchStamp}-${imageIndex}-${idx}-${date}-${isDeposit ? 'dep' : 'wd'}-${Math.round(Math.abs(amount) * 100)}`,
         'mt-bal',
       );
-      if (seenIds.has(id)) return;
+      let salt = 1;
+      while (seenIds.has(id)) {
+        id = sanitizeId(`${id}-${salt++}`, 'mt-bal');
+      }
       seenIds.add(id);
 
       imageIndexById[id] = imageIndex;
@@ -447,11 +451,14 @@ function parseVisualLinesToResults(
       pips = Math.round(diff * 10);
     }
 
-    const baseId = sanitizeId(
-      `mt-img-${date}-${symbol}-${direction}-${Math.round(lotSize * 100)}-${Math.round(entryPrice * 100)}-${Math.round(profit * 100)}`,
+    let id = sanitizeId(
+      `mt-img-${batchStamp}-${imageIndex}-${idx}-${date}-${symbol}-${direction}-${Math.round(lotSize * 100)}-${Math.round(profit * 100)}`,
       'mt-img',
     );
-    const id = seenIds.has(baseId) ? `${baseId}-${imageIndex}-${idx}` : baseId;
+    let salt = 1;
+    while (seenIds.has(id)) {
+      id = sanitizeId(`${id}-${salt++}`, 'mt-img');
+    }
     seenIds.add(id);
 
     let warning = '';
@@ -829,6 +836,9 @@ export async function scanMTScreenshots(
     let totalSkipped = 0;
     let overlapDuplicatesRemoved = 0;
 
+    const batchStamp = Date.now().toString(36);
+    const sharedSeenIds = new Set<string>();
+
     for (let i = 0; i < selected.length; i++) {
       currentFileIdx = i;
       const preprocessed = await preprocessScreenshotForOCR(selected[i]);
@@ -839,7 +849,13 @@ export async function scanMTScreenshots(
           { blocks: true, text: true },
         );
         const visualLines = extractVisualLinesFromRecognition(data, preprocessed);
-        const parsed = parseVisualLinesToResults(visualLines, activeAccountId, i);
+        const parsed = parseVisualLinesToResults(
+          visualLines,
+          activeAccountId,
+          i,
+          batchStamp,
+          sharedSeenIds,
+        );
 
         allXauusd.push(...parsed.xauusdEntries);
         allOther.push(...parsed.otherTradeEntries);

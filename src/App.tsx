@@ -48,6 +48,7 @@ import { EntryModal } from './components/EntryModal';
 import { ExcelSheetView } from './components/ExcelSheetView';
 import { ExtrasAndCalculator } from './components/ExtrasAndCalculator';
 import { LotCalculatorView } from './components/LotCalculatorView';
+import { MT5AutoSyncModal, MT5SyncLiveStatus } from './components/MT5AutoSyncModal';
 import { NumberInput } from './components/NumberInput';
 import { OverviewDashboard } from './components/OverviewDashboard';
 import { PreTradeChecklistView } from './components/PreTradeChecklistView';
@@ -94,6 +95,14 @@ import {
   syncTargetSettings,
   toISODate,
 } from './utils/tradingMath';
+import {
+  MT5AutoSyncConfig,
+  MT5SyncedTradePayload,
+  convertSyncedPayloadToEntry,
+  isGoldSymbol,
+  loadMT5AutoSyncConfig,
+  saveMT5AutoSyncConfig,
+} from './utils/mt5AutoSync';
 import {
   decodeSyncCode,
   loadVaultSnapshot,
@@ -416,6 +425,18 @@ export default function App() {
   const [isAccountModalOpen, setIsAccountModalOpen] = useState(false);
   const [isPrintModalOpen, setIsPrintModalOpen] = useState(false);
   const [isCloudSyncModalOpen, setIsCloudSyncModalOpen] = useState(false);
+  const [isMt5AutoSyncOpen, setIsMt5AutoSyncOpen] = useState(false);
+  const [mt5AutoSyncConfig, setMt5AutoSyncConfig] =
+    useState<MT5AutoSyncConfig>(loadMT5AutoSyncConfig);
+  const [mt5PendingTrades, setMt5PendingTrades] = useState<MT5SyncedTradePayload[]>([]);
+  const [mt5SyncStatus, setMt5SyncStatus] = useState<MT5SyncLiveStatus>({
+    sseConnected: false,
+    lastPingAt: null,
+    lastSyncAt: null,
+    lastSource: null,
+    lastAccountLabel: null,
+    recentSyncedCount: 0,
+  });
   const [incomingSyncPayload, setIncomingSyncPayload] = useState<JournalBackupPayload | null>(null);
   const [modalDefaultDate, setModalDefaultDate] = useState<string | undefined>(undefined);
   const [editingEntry, setEditingEntry] = useState<TradingEntry | null>(null);
@@ -427,9 +448,15 @@ export default function App() {
   const maxTradesPerDayRef = useRef(maxTradesPerDay);
   const autoLockMinutesRef = useRef(autoLockMinutes);
   const preTradeDraftIdsRef = useRef(preTradeDraftIds);
+  const mt5AutoSyncConfigRef = useRef(mt5AutoSyncConfig);
+  const userRef = useRef(user);
+  const timeFilterRef = useRef(timeFilter);
   maxTradesPerDayRef.current = maxTradesPerDay;
   autoLockMinutesRef.current = autoLockMinutes;
   preTradeDraftIdsRef.current = preTradeDraftIds;
+  mt5AutoSyncConfigRef.current = mt5AutoSyncConfig;
+  userRef.current = user;
+  timeFilterRef.current = timeFilter;
 
   useEffect(() => {
     const timer = window.setInterval(() => setNow(new Date()), 1000);
@@ -546,6 +573,8 @@ export default function App() {
   );
 
   const activeAccountId = activeAccount?.id || 'acc-real';
+  const activeAccountIdRef = useRef(activeAccountId);
+  activeAccountIdRef.current = activeAccountId;
 
   const currency: CurrencySettings = useMemo(
     () => ({
@@ -1290,8 +1319,9 @@ export default function App() {
 
   const handleImportEntries = async (
     imported: TradingEntry[],
-    options?: { allowDuplicates?: boolean },
+    options?: { allowDuplicates?: boolean; accountIdOverride?: string },
   ) => {
+    const targetAccountId = options?.accountIdOverride || activeAccountIdRef.current;
     const existingIds = new Set(entriesRef.current.map((e) => e.id));
     const preNormalized = imported.map((item, idx) => {
       let id = sanitizeId(item.id || `imp-${Date.now()}-${idx}`, 'imp');
@@ -1302,7 +1332,7 @@ export default function App() {
       return {
         ...item,
         id,
-        accountId: activeAccountId,
+        accountId: targetAccountId,
       };
     });
     const normalized = options?.allowDuplicates
@@ -1313,11 +1343,12 @@ export default function App() {
     setEntries((prev) => [...normalized, ...prev]);
 
     // Ensure imported historical trades (e.g. from older months) are immediately visible
-    if (filterEntriesByTime(normalized, timeFilter).length < normalized.length) {
+    if (filterEntriesByTime(normalized, timeFilterRef.current).length < normalized.length) {
       setTimeFilter(TimeFilter.ALL);
     }
 
-    if (!user) {
+    const currentUser = userRef.current;
+    if (!currentUser) {
       markUnsyncedLocal(true);
       return;
     }
@@ -1327,17 +1358,261 @@ export default function App() {
         const batch = writeBatch(db);
         for (const item of normalized.slice(i, i + 400)) {
           batch.set(
-            doc(db, 'users', user.uid, 'entries', item.id),
-            toEntryCreatePayload(item, user.uid),
+            doc(db, 'users', currentUser.uid, 'entries', item.id),
+            toEntryCreatePayload(item, currentUser.uid),
           );
         }
         await batch.commit();
       }
       setLastSyncedAt(new Date());
     } catch (err) {
-      handleFirestoreError(err, OperationType.WRITE, `users/${user.uid}/entries`);
+      handleFirestoreError(err, OperationType.WRITE, `users/${currentUser.uid}/entries`);
     }
   };
+
+  const handleUpdateMt5AutoSyncConfig = (next: MT5AutoSyncConfig) => {
+    setMt5AutoSyncConfig(next);
+    saveMT5AutoSyncConfig(next);
+  };
+
+  const processIncomingMt5Trades = async (
+    incoming: MT5SyncedTradePayload[],
+    forceImport = false,
+  ) => {
+    if (!Array.isArray(incoming) || incoming.length === 0) return;
+    const cfg = mt5AutoSyncConfigRef.current;
+
+    if (!forceImport && !cfg.autoImport) {
+      setMt5PendingTrades((prev) => {
+        const seen = new Set(prev.map((t) => t.ticket));
+        const merged = [...prev];
+        for (const item of incoming) {
+          if (!seen.has(item.ticket)) {
+            seen.add(item.ticket);
+            merged.push(item);
+          }
+        }
+        return merged;
+      });
+      return;
+    }
+
+    const targetAccountId = activeAccountIdRef.current;
+    const existingIds = new Set(entriesRef.current.map((e) => e.id));
+    const toImport: TradingEntry[] = [];
+    const ackTickets: string[] = [];
+
+    for (const payload of incoming) {
+      ackTickets.push(payload.ticket);
+      const isCashflow = payload.type === 'DEPOSIT' || payload.type === 'WITHDRAWAL';
+      if (isCashflow && !cfg.includeCashflow) continue;
+      if (!isCashflow && cfg.goldOnly && !isGoldSymbol(payload.symbol)) continue;
+
+      const converted = convertSyncedPayloadToEntry(payload, targetAccountId);
+      if (!existingIds.has(converted.id)) {
+        existingIds.add(converted.id);
+        toImport.push(converted);
+      }
+    }
+
+    if (toImport.length > 0) {
+      await handleImportEntries(toImport, {
+        allowDuplicates: true,
+        accountIdOverride: targetAccountId,
+      });
+      setMt5SyncStatus((prev) => ({
+        ...prev,
+        recentSyncedCount: prev.recentSyncedCount + toImport.length,
+      }));
+      setSyncNotice(
+        t(
+          `បានទាញ Auto Sync ${toImport.length} ជួរពី MT5 Desktop/VPS ចូលក្នុងតារាងរួចរាល់!`,
+          `Auto-Synced ${toImport.length} trade(s) from MT5 Desktop/VPS!`,
+        ),
+      );
+      window.setTimeout(() => setSyncNotice(null), 5000);
+    }
+
+    if (ackTickets.length > 0 && cfg.syncKey.length >= 12) {
+      const ackSet = new Set(ackTickets);
+      setMt5PendingTrades((prev) => prev.filter((item) => !ackSet.has(item.ticket)));
+      try {
+        await fetch('/api/mt5-sync/ack', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Sync-Key': cfg.syncKey,
+          },
+          body: JSON.stringify({ syncKey: cfg.syncKey, tickets: ackTickets }),
+        });
+      } catch {
+        // ignore transient network errors
+      }
+    }
+  };
+
+  const processIncomingMt5TradesRef = useRef(processIncomingMt5Trades);
+  processIncomingMt5TradesRef.current = processIncomingMt5Trades;
+
+  const refreshMt5SyncStatus = async () => {
+    const key = mt5AutoSyncConfigRef.current.syncKey;
+    if (!key || key.length < 12) return;
+    try {
+      const resp = await fetch(`/api/mt5-sync/status?key=${encodeURIComponent(key)}`);
+      if (!resp.ok) return;
+      const data = (await resp.json()) as {
+        ok?: boolean;
+        pendingTrades?: MT5SyncedTradePayload[];
+        lastPingAt?: string | null;
+        lastSyncAt?: string | null;
+        lastSource?: string | null;
+        lastAccountLabel?: string | null;
+      };
+      if (!data.ok) return;
+      setMt5SyncStatus((prev) => ({
+        ...prev,
+        lastPingAt: data.lastPingAt ?? prev.lastPingAt,
+        lastSyncAt: data.lastSyncAt ?? prev.lastSyncAt,
+        lastSource: data.lastSource ?? prev.lastSource,
+        lastAccountLabel: data.lastAccountLabel ?? prev.lastAccountLabel,
+      }));
+      if (Array.isArray(data.pendingTrades) && data.pendingTrades.length > 0) {
+        await processIncomingMt5TradesRef.current(data.pendingTrades, false);
+      }
+    } catch {
+      // ignore offline
+    }
+  };
+
+  const handleSendMt5TestTrade = async () => {
+    const key = mt5AutoSyncConfigRef.current.syncKey;
+    if (!key || key.length < 12) {
+      throw new Error('Sync Key must be at least 12 characters');
+    }
+    const nowIso = new Date().toISOString().replace('T', ' ').slice(0, 19);
+    const resp = await fetch('/api/mt5-sync', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Sync-Key': key,
+      },
+      body: JSON.stringify({
+        syncKey: key,
+        source: 'MT5 Test Ping',
+        account: 'CXMDirect-Test',
+        trades: [
+          {
+            ticket: `test_${Date.now()}`,
+            symbol: 'XAUUSD',
+            type: 'BUY',
+            volume: 0.05,
+            openPrice: 2650.0,
+            closePrice: 2655.0,
+            profit: 25.0,
+            commission: -0.35,
+            swap: 0,
+            openTime: nowIso,
+            closeTime: nowIso,
+            comment: 'Test Auto Sync',
+          },
+        ],
+      }),
+    });
+    if (!resp.ok) {
+      throw new Error(`HTTP ${resp.status}`);
+    }
+  };
+
+  useEffect(() => {
+    const syncKey = mt5AutoSyncConfig.syncKey;
+    if (!mt5AutoSyncConfig.enabled || !syncKey || syncKey.length < 12) {
+      setMt5SyncStatus((prev) => ({ ...prev, sseConnected: false }));
+      return;
+    }
+
+    let es: EventSource | null = null;
+    try {
+      es = new EventSource(`/api/mt5-sync/stream?key=${encodeURIComponent(syncKey)}`);
+      es.onopen = () => {
+        setMt5SyncStatus((prev) => ({ ...prev, sseConnected: true }));
+      };
+      es.onerror = () => {
+        setMt5SyncStatus((prev) => ({ ...prev, sseConnected: false }));
+      };
+      es.addEventListener('init', (ev) => {
+        try {
+          const payload = JSON.parse((ev as MessageEvent).data) as {
+            pendingTrades?: MT5SyncedTradePayload[];
+            lastPingAt?: string | null;
+            lastSyncAt?: string | null;
+            lastSource?: string | null;
+            lastAccountLabel?: string | null;
+          };
+          setMt5SyncStatus((prev) => ({
+            ...prev,
+            sseConnected: true,
+            lastPingAt: payload.lastPingAt ?? prev.lastPingAt,
+            lastSyncAt: payload.lastSyncAt ?? prev.lastSyncAt,
+            lastSource: payload.lastSource ?? prev.lastSource,
+            lastAccountLabel: payload.lastAccountLabel ?? prev.lastAccountLabel,
+          }));
+          if (Array.isArray(payload.pendingTrades) && payload.pendingTrades.length > 0) {
+            void processIncomingMt5TradesRef.current(payload.pendingTrades, false);
+          }
+        } catch {
+          // ignore malformed payload
+        }
+      });
+      es.addEventListener('status', (ev) => {
+        try {
+          const payload = JSON.parse((ev as MessageEvent).data) as {
+            lastPingAt?: string | null;
+            lastSyncAt?: string | null;
+            lastSource?: string | null;
+            lastAccountLabel?: string | null;
+          };
+          setMt5SyncStatus((prev) => ({
+            ...prev,
+            lastPingAt: payload.lastPingAt ?? prev.lastPingAt,
+            lastSyncAt: payload.lastSyncAt ?? prev.lastSyncAt,
+            lastSource: payload.lastSource ?? prev.lastSource,
+            lastAccountLabel: payload.lastAccountLabel ?? prev.lastAccountLabel,
+          }));
+        } catch {
+          // ignore
+        }
+      });
+      es.addEventListener('trades', (ev) => {
+        try {
+          const payload = JSON.parse((ev as MessageEvent).data) as {
+            trades?: MT5SyncedTradePayload[];
+            lastPingAt?: string | null;
+            lastSyncAt?: string | null;
+            lastSource?: string | null;
+            lastAccountLabel?: string | null;
+          };
+          setMt5SyncStatus((prev) => ({
+            ...prev,
+            lastPingAt: payload.lastPingAt ?? prev.lastPingAt,
+            lastSyncAt: payload.lastSyncAt ?? prev.lastSyncAt,
+            lastSource: payload.lastSource ?? prev.lastSource,
+            lastAccountLabel: payload.lastAccountLabel ?? prev.lastAccountLabel,
+          }));
+          if (Array.isArray(payload.trades) && payload.trades.length > 0) {
+            void processIncomingMt5TradesRef.current(payload.trades, false);
+          }
+        } catch {
+          // ignore
+        }
+      });
+    } catch {
+      setMt5SyncStatus((prev) => ({ ...prev, sseConnected: false }));
+    }
+
+    return () => {
+      es?.close();
+    };
+  }, [mt5AutoSyncConfig.syncKey, mt5AutoSyncConfig.enabled]);
 
   const handleOpenAddModal = (date?: string) => {
     setEditingEntry(null);
@@ -2679,6 +2954,9 @@ export default function App() {
               onDeleteEntriesBatch={handleDeleteEntriesBatch}
               onQuickAddRow={handleQuickAddExcelRow}
               onImportEntries={handleImportEntries}
+              onOpenMt5AutoSync={() => setIsMt5AutoSyncOpen(true)}
+              mt5AutoSyncPendingCount={mt5PendingTrades.length}
+              mt5AutoSyncConnected={mt5SyncStatus.sseConnected}
             />
           )}
 
@@ -2816,6 +3094,19 @@ export default function App() {
         onRemoveAppPassword={handleRemoveAppPassword}
         onChangeAutoLockMinutes={handleUpdateAutoLockMinutes}
         onLockAppNow={handleLockAppNow}
+      />
+
+      <MT5AutoSyncModal
+        isOpen={isMt5AutoSyncOpen}
+        onClose={() => setIsMt5AutoSyncOpen(false)}
+        config={mt5AutoSyncConfig}
+        onUpdateConfig={handleUpdateMt5AutoSyncConfig}
+        syncStatus={mt5SyncStatus}
+        pendingTrades={mt5PendingTrades}
+        onImportPendingNow={() => void processIncomingMt5Trades(mt5PendingTrades, true)}
+        onSendTestTrade={handleSendMt5TestTrade}
+        onRefreshStatus={refreshMt5SyncStatus}
+        accountName={activeAccount?.name || 'XAUUSD Account'}
       />
 
       <OfflineIndicator />
